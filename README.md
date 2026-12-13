@@ -30,6 +30,7 @@ Assistant's own LoRaWAN hub (2026.11 and later) as a connection, beside ChirpSta
 - [Tests](#tests)
 - [Limits and what is not done](#limits-and-what-is-not-done)
 - [Credits](#credits)
+- [License](#license)
 
 ## What it does
 
@@ -588,6 +589,12 @@ python -m unittest discover -s tests
 - Dragino, Milesight and Seeed SenseCAP catalog entries point at each vendor's published decoders, pinned to a
   revision. Their code is not copied here.
 - Built on [Home Assistant](https://www.home-assistant.io/) and [ESPHome](https://esphome.io/).
+
+## License
+
+Copyright 2026 the RadioHA authors. Licensed under the [Apache License, Version 2.0](LICENSE).
+
+The device library data derived from rtl_433 stays under that project's terms (see Credits).
 
 RadioHA is not affiliated with or endorsed by Lutron, Cao Gadgets, Makerfabs, LilyGO, Semtech or the LoRa Alliance.
 Names are used only to say what the software works with.
