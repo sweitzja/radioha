@@ -18,14 +18,14 @@ from .const import DOMAIN, PANEL_URL_PATH, STATIC_URL
 from .hub import RadioHAHub, WIRELESSTAG_ROLES, WatchInUse
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.EVENT]
-PANEL_VERSION = "0.4.57"
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.EVENT, Platform.DEVICE_TRACKER]
+PANEL_VERSION = "0.4.59"
 _DATA_LORAWAN = "radioha_lorawan_config"
 _DATA_ESPHOME_RADIO = "radioha_esphome_radio_keys"
 _LORAWAN_SCHEMA = vol.Schema({
     vol.Required("bind"): str,
     vol.Optional("port", default=1700): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
-    vol.Required("gateways"): {
+    vol.Optional("gateways", default=dict): {
         vol.All(vol.Match(r"^[a-fA-F0-9]{16}$"), str.lower): {
             vol.Required("name"): str,
             vol.Optional("channel_plan", default="US915"): str,
@@ -88,6 +88,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     websocket_api.async_register_command(hass, ws_lorawan_downlink)
     websocket_api.async_register_command(hass, ws_lorawan_update)
     websocket_api.async_register_command(hass, ws_register_lorawan_device)
+    websocket_api.async_register_command(hass, ws_gateway_setup)
+    websocket_api.async_register_command(hass, ws_save_lorawan_gateway)
+    websocket_api.async_register_command(hass, ws_remove_lorawan_gateway)
+    websocket_api.async_register_command(hass, ws_pending_gateway)
 
     try:
         if not hass.data.get(_DATA_STATIC):
@@ -434,6 +438,59 @@ async def ws_gateway_wifi_scan(hass: HomeAssistant, connection: websocket_api.Ac
         view = await hub.async_scan_wifi(msg["key"])
     except Exception as err:  # noqa: BLE001 - the gateway's own refusal is shown to the user
         connection.send_error(msg["id"], "scan_failed", str(err))
+    else:
+        connection.send_result(msg["id"], view)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/gateways/setup"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_gateway_setup(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is not None:
+        connection.send_result(msg["id"], await hub.async_gateway_setup())
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/gateways/lorawan/save", vol.Required("eui"): str,
+                                  vol.Required("name"): str, vol.Required("channel_plan"): str,
+                                  vol.Optional("new", default=False): bool})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_save_lorawan_gateway(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        view = await hub.async_save_lorawan_gateway(msg["eui"], msg["name"], msg["channel_plan"], msg["new"])
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "gateway_failed", str(err))
+    else:
+        connection.send_result(msg["id"], view)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/gateways/lorawan/remove", vol.Required("key"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_remove_lorawan_gateway(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        await hub.async_remove_lorawan_gateway(msg["key"])
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "gateway_failed", str(err))
+    else:
+        connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/gateways/pending", vol.Required("eui"): str,
+                                  vol.Required("action"): vol.In(("ignore", "restore"))})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_pending_gateway(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        view = await hub.async_ignore_gateway(msg["eui"], msg["action"] == "ignore")
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "gateway_failed", str(err))
     else:
         connection.send_result(msg["id"], view)
 

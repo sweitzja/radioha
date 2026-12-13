@@ -24,7 +24,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
-from . import airtime, battery, caseta_groups, esphome_radio, ha_lorawan, lorawan, lorawan_esphome, lorawan_ota, makerfabs, spectrum, wifi_scan
+from . import airtime, battery, caseta_groups, esphome_radio, gateway_registry, ha_lorawan, lorawan, lorawan_esphome, lorawan_ota, makerfabs, spectrum, wifi_scan
 from .lorawan_join import LINK_RATE, JoinManager
 from .lorawan_traffic import Traffic
 from . import protocols
@@ -115,6 +115,11 @@ class RadioHAHub:
         self._watches: dict[str, dict] = {}
         self._lorawan_config = lorawan_config
         self._lorawan_transport: asyncio.DatagramTransport | None = None
+        self._lorawan_forwarder: lorawan.PacketForwarder | None = None
+        self._lorawan_listen: tuple[str, int] = ("0.0.0.0", 1700)
+        self._gateway_store: Store = Store(hass, 1, "radioha.gateways")
+        self._gateway_registry = gateway_registry.GatewayRegistry()
+        self._dirty_pending = False
         self.lorawan_joins: JoinManager | None = None
         self.lorawan_traffic = Traffic()
         self._lorawan_esphome = lorawan_esphome.Assembler()
@@ -222,6 +227,7 @@ class RadioHAHub:
         if self._lorawan_transport is not None:
             self._lorawan_transport.close()
             self._lorawan_transport = None
+        self._lorawan_forwarder = None
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -319,7 +325,12 @@ class RadioHAHub:
                 self._on_change("device", key)
 
     async def _async_start_lorawan(self, config: dict | None) -> None:
-        gateways = config["gateways"] if config else {}
+        # The gateway list lives in RadioHA's own storage. Gateways from an older configuration.yaml are taken over once.
+        registry = self._gateway_registry = gateway_registry.GatewayRegistry(
+            await self._gateway_store.async_load(), config["gateways"] if config else None)
+        if registry.changed:
+            await self._gateway_store.async_save(registry.data())
+        gateways = registry.gateways
         for eui, settings in gateways.items():
             gw = self.tracker.register_gateway(f"lorawan-{eui}")
             gw["name"] = settings["name"]
@@ -332,7 +343,8 @@ class RadioHAHub:
             if await store.async_load() != state:
                 raise OSError("LoRaWAN state could not be persisted")
 
-        forwarder = lorawan.PacketForwarder(gateways, self._lorawan_contact, self._lorawan_reception, self._lorawan_stat)
+        forwarder = self._lorawan_forwarder = lorawan.PacketForwarder(
+            gateways, self._lorawan_contact, self._lorawan_reception, self._lorawan_stat, self._lorawan_unknown)
         async def send(eui: str, source_ip: str | None, packet: dict) -> str:
             if "link" in packet:
                 if eui.removeprefix("lorawan-") in gateways:      # a packet forwarder with an ESP-NOW radio
@@ -369,17 +381,108 @@ class RadioHAHub:
         for device in self.lorawan_joins.joined_devices():
             self.tracker.restore_lorawan_device(*device)
             self._sync_lorawan_readings(device[0])
-        if config is None:
-            return
+        # Always listening, so a gateway pointed at Home Assistant can be found and added from the panel.
+        bind, port = self._lorawan_listen = (config["bind"], config["port"]) if config else ("0.0.0.0", 1700)
         try:
             self._lorawan_transport, _ = await self.hass.loop.create_datagram_endpoint(
                 lambda: forwarder,
-                local_addr=(config["bind"], config["port"]),
+                local_addr=(bind, port),
             )
         except OSError:
-            _LOGGER.exception("Could not start the LoRaWAN gateway listener on %s:%s", config["bind"], config["port"])
+            _LOGGER.exception("Could not start the LoRaWAN gateway listener on %s:%s", bind, port)
         else:
-            _LOGGER.info("LoRaWAN gateway listener started on %s:%s", config["bind"], config["port"])
+            _LOGGER.info("LoRaWAN gateway listener started on %s:%s", bind, port)
+
+    # ---- packet-forwarder gateways: added, changed and removed from the panel --------------------------------------
+    @callback
+    def _lorawan_unknown(self, eui: str, ip: str) -> None:
+        if self._gateway_registry.knock(eui, ip, time.time()):
+            self._dirty_pending = True
+            self._schedule_flush()
+
+    def pending_gateways_view(self) -> dict:
+        registry = self._gateway_registry
+        return {"pending": [{**entry, "eui": entry["eui"].upper()} for entry in registry.pending(time.time())],
+                "ignored": [eui.upper() for eui in sorted(registry.ignored)]}
+
+    def _pending_changed(self) -> None:
+        self._send_update({"now": time.time(), "devices": [], "gateways": [], "packets": [],
+                           "pending_gateways": self.pending_gateways_view()})
+
+    def _apply_lorawan_gateway(self, eui: str) -> dict:
+        settings = self._gateway_registry.gateways[eui]
+        key = f"lorawan-{eui}"
+        gw = self.tracker.register_gateway(key)
+        gw["name"] = settings["name"]
+        status = gw["lorawan"] if isinstance(gw.get("lorawan"), dict) else {}
+        status.update(eui=eui.upper(), channel_plan=settings["channel_plan"])
+        gw["lorawan"] = status
+        self.lorawan_joins.set_gateway(eui, settings["channel_plan"], settings.get("tx_power", 14))
+        status["tx_power"] = self.lorawan_joins.power(eui)
+        self._lorawan_forwarder.set_gateways(self._gateway_registry.gateways)
+        self._on_change("gateway", key)
+        self._schedule_save()
+        return gw
+
+    async def async_save_lorawan_gateway(self, eui: str, name: str, channel_plan: str, new: bool) -> dict:
+        """Add a packet-forwarder gateway, or rename one and change its channel plan. No restart is needed."""
+        if self.lorawan_joins is None or self._lorawan_forwarder is None:
+            raise ValueError("The LoRaWAN listener is unavailable.")
+        registry = self._gateway_registry
+        eui = registry.add(eui, name, channel_plan) if new else registry.update(eui, name, channel_plan)
+        await self._gateway_store.async_save(registry.data())
+        gw = self._apply_lorawan_gateway(eui)
+        self._pending_changed()
+        return self.gateway_view(gw)
+
+    async def async_remove_lorawan_gateway(self, key: str) -> None:
+        gw = self.tracker.gateways.get(key)
+        if gw is None or not isinstance(gw.get("lorawan"), dict) or self.lorawan_joins is None:
+            raise ValueError("This is not a LoRaWAN gateway.")
+        registry = self._gateway_registry
+        eui = registry.remove(gw["lorawan"]["eui"])
+        await self._gateway_store.async_save(registry.data())
+        self.lorawan_joins.remove_gateway(eui)
+        self._lorawan_forwarder.set_gateways(registry.gateways)
+        del self.tracker.gateways[key]
+        for dev in self.tracker.devices.values():
+            if dev["signal"].pop(key, None) is not None:
+                self._dirty_devices.add(dev["key"])
+        self._schedule_save()
+        self._schedule_flush()
+        self._send_update({"now": time.time(), "devices": [], "gateways": [], "packets": [], "removed_gateways": [key]})
+
+    async def async_ignore_gateway(self, eui: str, ignored: bool) -> dict:
+        """Hide an unknown gateway for good, or let it be listed again."""
+        registry = self._gateway_registry
+        registry.ignore(eui) if ignored else registry.restore(eui)
+        await self._gateway_store.async_save(registry.data())
+        self._pending_changed()
+        return self.pending_gateways_view()
+
+    async def async_gateway_setup(self) -> dict:
+        """What the add-a-gateway wizard shows: where gateways must send, and the ESPHome devices and their state."""
+        bind, port = self._lorawan_listen
+        address = bind
+        if bind in ("0.0.0.0", "::"):
+            try:
+                from homeassistant.components import network
+                address = await network.async_get_source_ip(self.hass)
+            except Exception:  # noqa: BLE001 - the wizard then asks for Home Assistant's address in words
+                address = None
+        dev_reg = dr.async_get(self.hass)
+        by_device = {gw["ha_device_id"]: gw for gw in self.tracker.gateways.values() if gw.get("ha_device_id")}
+        esphome = []
+        for entry in self.hass.config_entries.async_entries("esphome"):
+            device = next(iter(dr.async_entries_for_config_entry(dev_reg, entry.entry_id)), None)
+            gw = by_device.get(device.id) if device else None
+            esphome.append({"name": (device.name_by_user or device.name if device else None) or entry.title,
+                            "device_id": device.id if device else None,
+                            "gateway": gw["key"] if gw else None,
+                            "last_seen": (gw.get("last_seen") or None) if gw else None})
+        esphome.sort(key=lambda row: (row["gateway"] is None, row["name"].lower()))
+        return {"address": address, "port": port, "listening": self._lorawan_transport is not None,
+                "channel_plans": list(gateway_registry.CHANNEL_PLANS), "esphome": esphome}
 
     @callback
     def _lorawan_join_changed(self) -> None:
@@ -1828,7 +1931,8 @@ class RadioHAHub:
                 "devices": [self.device_view(d) for d in self.tracker.devices.values()],
                 "gateways": [self.gateway_view(g) for g in self.tracker.gateways.values()],
                 "packets": [packet_view(p) for p in list(self.tracker.packets)[-200:]],
-                "lorawan_joins": self.lorawan_joins.view() if self.lorawan_joins else []}
+                "lorawan_joins": self.lorawan_joins.view() if self.lorawan_joins else [],
+                "pending_gateways": self.pending_gateways_view()}
 
     @callback
     def async_subscribe(self, send: Callable[[dict], None]) -> CALLBACK_TYPE:
@@ -1845,6 +1949,7 @@ class RadioHAHub:
             self._dirty_gateways.clear()
             self._dirty_packets.clear()
             self._dirty_joins = False
+            self._dirty_pending = False
         elif self._flush_unsub is None:
             self._flush_unsub = async_call_later(self.hass, 0.5, self._flush)
 
@@ -1859,7 +1964,9 @@ class RadioHAHub:
                    "packets": [packet_view(p) for p in self._dirty_packets.values()]}
         if self._dirty_joins and self.lorawan_joins is not None:
             payload["lorawan_joins"] = self.lorawan_joins.view()
-        self._dirty_joins = False
+        if self._dirty_pending:
+            payload["pending_gateways"] = self.pending_gateways_view()
+        self._dirty_joins = self._dirty_pending = False
         self._dirty_devices.clear()
         self._dirty_gateways.clear()
         self._dirty_packets.clear()

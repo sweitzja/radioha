@@ -79,6 +79,17 @@
     listener: { label: "Listen to another gateway", detail: "Hear tags on the existing Tag Manager’s network with ACKs disarmed." },
     migration: { label: "Migrate tags", detail: "Listen while the old Tag Manager runs. Review the slots before switching it off." },
   };
+  // Where the packet-forwarder settings are on each gateway's own page.
+  const GATEWAY_MODELS = {
+    dragino: { label: "Dragino (LPS8, LG308, DLOS8 and similar)",
+      where: "In the gateway's menu open LoRaWAN, then LoRaWAN (on newer firmware: LoRaWAN — Semtech UDP). Set Service Provider to Custom / Private LoRaWAN.",
+      plan: "Open LoRa, then LoRa, and set the Frequency Plan to match your devices, for example US915 with sub-band 2 (channels 8–15).",
+      save: "Click Save&Apply on both pages." },
+    other: { label: "Another gateway",
+      where: "Find the packet forwarder or LoRaWAN network server settings. Choose Semtech UDP (also called the legacy packet forwarder), not Basics Station or MQTT.",
+      plan: "Set the frequency plan to match your devices, for example US915 with sub-band 2 (channels 8–15).",
+      save: "Save and apply the settings. Some gateways need a restart." },
+  };
   const ADD_TECH = {
     wirelesstag: { label: "WirelessTag", description: "Temperature, humidity, motion and leak tags", owner: "WirelessTag app",
       link: "https://mytaglist.com/eth/", steps: ["Select the Tag Manager for this network.", "Power one unassociated tag, then choose Add a New Tag and Scan.", "Choose the found tag and press Associate. RadioHA watches for its first report."] },
@@ -352,6 +363,12 @@
   .live-list .dim{color:var(--mut)}
   .top .btn{margin:0;white-space:nowrap}
   dialog{width:min(530px,calc(100vw - 28px));max-height:calc(100vh - 28px);border:1px solid var(--line);border-radius:12px;padding:20px;background:var(--card);color:inherit;font:inherit}
+  .gw-wide{grid-column:1/-1}.gw-top{display:flex;flex-wrap:wrap;align-items:center;gap:12px}.gw-top .btn{margin:0}.gw-top .note{margin:0}
+  .gw.pend{border-color:var(--warn)}.gw.pend .btn{margin:0}.tabs .cnt.pend{background:var(--warn);color:#1b1b1b;font-weight:600;white-space:nowrap}
+  .gw-ignored{color:var(--mut);font-size:13px}.gw-ignored summary{cursor:pointer}
+  .gww-kv{margin:8px 0}.gww-kv .chip{padding:1px 9px;margin-left:6px}.gww-wait{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:14px 0}.gww-wait .note{margin:0}
+  .gww-row{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0}.gww-row .h{display:flex;align-items:center;gap:8px}.gww-row .sp{flex:1}
+  #gw-wizard .cfg{border-top:0;padding-top:0}#gw-wizard .cfg label{display:block;margin:10px 0 4px;font-size:12px;color:var(--mut)}#gw-wizard input[readonly]{opacity:.7}
   dialog::backdrop{background:rgba(0,0,0,.62)}.pair-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
   .pair-head h2{margin:0;font-size:19px}.pair-close{background:none;border:0;color:inherit;font-size:22px;cursor:pointer}
   .profile-list{display:grid;margin-top:14px}.profile-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
@@ -384,6 +401,7 @@
       this._lw = { span: 3600, metric: "packets", data: null, error: null, loading: false, loadedAt: 0, paused: false, open: new Set(), type: "all", q: "" };
       this._sel = null; this._paused = false; this._skew = 0; this._started = false;
       this._gwEdit = {}; this._gwMsg = {}; this._gwBusy = {}; this._gwForce = true;
+      this._pendingGw = []; this._ignoredGw = []; this._gwWiz = null;
       this._wtEdit = new Map(); this._wtView = new Map(); this._wtAll = new Set(); this._wtMsg = new Map();
       this._scanOpen = new Set(); this._scanEdit = new Map(); this._scanData = new Map(); this._scanMsg = new Map();
       this._scanLoading = new Set(); this._scanSeen = new Map(); this._scanLive = new Map();
@@ -441,6 +459,7 @@
         snap.gateways.forEach((g) => this._gateways.set(g.key, g));
         this._packets = snap.packets.slice().reverse();
         this._joins = snap.lorawan_joins || [];
+        this._setPending(snap.pending_gateways);
         this._powerOptions = snap.power_options || {};
         this._error = null;
         this._unsub = this._hass.connection.subscribeMessage((m) => this._update(m), { type: "radioha/subscribe" });
@@ -463,6 +482,9 @@
         return;
       }
       if (m.lorawan_joins) this._joins = m.lorawan_joins;
+      if (m.pending_gateways) { this._setPending(m.pending_gateways); this._gwForce = true; }
+      (m.removed_gateways || []).forEach((key) => { this._gateways.delete(key); this._gwForce = true; });
+      if (this._gwWiz && (m.pending_gateways || m.gateways?.length)) this._renderGwWiz();
       (m.devices || []).forEach((d) => this._devices.set(d.key, d));
       (m.gateways || []).forEach((g) => {
         this._gateways.set(g.key, g);
@@ -504,7 +526,7 @@
           <div id="airtime"></div>
           <div id="lorawan"></div>
           <div id="protocols"></div>
-        </div><div class="tip" id="tip"></div><div class="drawer" id="drawer"></div><dialog id="pair" aria-labelledby="pair-title"></dialog>
+        </div><div class="tip" id="tip"></div><div class="drawer" id="drawer"></div><dialog id="pair" aria-labelledby="pair-title"></dialog><dialog id="gw-wizard" aria-labelledby="gww-title"></dialog>
         <dialog id="profile-library" aria-labelledby="profile-title"></dialog>`;
       const $ = (id) => r.getElementById(id);
       $("q").addEventListener("input", (e) => { this._q = e.target.value.toLowerCase(); this._render(); });
@@ -529,6 +551,10 @@
         if (e.target.id === "payload-direction") this._updatePayloadTest(e.target.form);
       });
       $("pair").addEventListener("click", (e) => { const b = e.target.closest("button[data-pair]"); if (b) this._pairClick(b); });
+      $("gw-wizard").addEventListener("click", (e) => { const b = e.target.closest("button[data-gww]"); if (b) this._gwWizClick(b); });
+      $("gw-wizard").addEventListener("submit", (e) => { e.preventDefault(); if (e.target.matches("[data-gww-form]")) this._gwWizSave(e.target); });
+      $("gw-wizard").addEventListener("change", (e) => { if (e.target.dataset.gwwModel !== undefined && this._gwWiz) { this._gwWiz.model = e.target.value; this._renderGwWiz(); } });
+      $("gw-wizard").addEventListener("close", () => { clearInterval(this._gwWizTimer); this._gwWiz = null; });
       $("pair").addEventListener("submit", (e) => {
         if (e.target.matches("[data-join-register]")) { e.preventDefault(); this._registerJoin(e.target); return; }
         if (!e.target.matches("[data-join-approval]")) return;
@@ -626,6 +652,13 @@
         } else if (e.target.tagName === "INPUT") this._gwChange(e, true);
       });
       gwBox.addEventListener("click", (e) => {
+        if (e.target.closest("button[data-gw-add]")) { this._gwWizOpen(); return; }
+        const pendingGw = e.target.closest("button[data-gw-pending]");
+        if (pendingGw) { this._gwPendingAction(pendingGw.dataset.gwPending, pendingGw.closest("[data-eui]").dataset.eui); return; }
+        const editGw = e.target.closest("button[data-gw-edit]");
+        if (editGw) { const g = this._gateways.get(editGw.closest(".gw").dataset.g); this._gwWizOpen({ step: "name", edit: true, eui: g.lorawan.eui, name: g.name, plan: g.lorawan.channel_plan }); return; }
+        const removeGw = e.target.closest("button[data-gw-remove]");
+        if (removeGw) { this._gwRemove(removeGw.closest(".gw").dataset.g); return; }
         const wifiScan = e.target.closest("button[data-gw-wifi-scan]");
         if (wifiScan) { this._runWifiScan(wifiScan.closest(".gw").dataset.g); return; }
         const power = e.target.closest("button[data-gw-power]");
@@ -2225,6 +2258,180 @@
       } catch (err) { this._wifiScanMsg = { key, text: err.message || "The scan failed." }; }
       this._wifiScanBusy = null; this._gwForce = true; this._render();
     }
+    // ---- Add a gateway: the wizard, and unknown gateways waiting to be added ----
+    _setPending(view) {
+      if (!view) return;
+      this._pendingGw = view.pending || []; this._ignoredGw = view.ignored || [];
+    }
+    _gwPendingHtml(now) {
+      const admin = this._hass?.user?.is_admin;
+      return this._pendingGw.map((p) => `<div class="gw pend" data-eui="${esc(p.eui)}"><div class="h">${icon("tower")}<b>New gateway found</b><div class="sp"></div><span class="pill idle"><b></b>Not added</span></div>
+        <div class="kv"><span>Gateway EUI</span><span class="mono">${esc(p.eui)}</span><span>Sending from</span><span class="mono">${esc(p.ip)}</span>
+        <span>First seen</span><span>${ago(p.first_seen, now)}</span><span>Last seen</span><span>${ago(p.last_seen, now)}</span><span>Messages</span><span>${Number(p.packets).toLocaleString()}</span></div>
+        <div class="note">Nothing this gateway hears is used until you add it.</div>
+        ${admin ? `<div class="wt-actions"><button class="btn" data-gw-pending="add">Add this gateway</button><button class="chip" data-gw-pending="ignore">Ignore</button></div>` : ""}</div>`).join("");
+    }
+    _gwIgnoredHtml() {
+      if (!this._ignoredGw.length || !this._hass?.user?.is_admin) return "";
+      return `<details class="gw-wide gw-ignored"><summary>Ignored gateways (${this._ignoredGw.length})</summary>${this._ignoredGw.map((eui) => `<div class="wt-actions" data-eui="${esc(eui)}"><span class="mono">${esc(eui)}</span><button class="chip" data-gw-pending="restore">Stop ignoring</button></div>`).join("")}
+        <div class="note">A gateway you stop ignoring is listed again the next time it sends to Home Assistant.</div></details>`;
+    }
+    async _gwPendingAction(action, eui) {
+      if (action === "add") { this._gwWizOpen({ step: "name", eui, found: true }); return; }
+      try {
+        this._setPending(await this._hass.callWS({ type: "radioha/gateways/pending", eui, action }));
+        this._gwForce = true; this._render();
+      } catch (err) { window.alert(err.message || "Could not change the gateway list."); }
+    }
+    async _gwRemove(key) {
+      const g = this._gateways.get(key);
+      if (!g || !window.confirm(`Remove ${g.name}? RadioHA stops using what it hears. Devices stay, and you can add the gateway again later.`)) return;
+      try { await this._hass.callWS({ type: "radioha/gateways/lorawan/remove", key }); }
+      catch (err) { window.alert(err.message || "Could not remove the gateway."); }
+    }
+    _gwWizOpen(state = {}) {
+      this._gwWiz = { step: "kind", model: "dragino", ...state };
+      clearInterval(this._gwWizTimer);
+      this._gwWizTimer = setInterval(() => this._gwWizTick(), 3000);
+      this._renderGwWiz();
+      this._gwWizLoad();
+    }
+    async _gwWizLoad() {
+      const w = this._gwWiz;
+      if (!w || w.loading) return;
+      w.loading = true;
+      try { w.setup = await this._hass.callWS({ type: "radioha/gateways/setup" }); w.setupError = null; }
+      catch (err) { w.setupError = err.message || String(err); }
+      w.loading = false;
+      if (this._gwWiz === w) this._renderGwWiz();
+    }
+    _gwWizTick() {
+      const w = this._gwWiz;
+      if (!w) { clearInterval(this._gwWizTimer); return; }
+      if (w.step === "esphome") this._gwWizLoad();
+      else if (w.step === "listen" || w.step === "done") this._renderGwWiz();
+    }
+    _gwWizClose() {
+      clearInterval(this._gwWizTimer);
+      this._gwWiz = null;
+      const dialog = this.shadowRoot.getElementById("gw-wizard");
+      if (dialog?.open) dialog.close();
+    }
+    _gwWizClick(b) {
+      const w = this._gwWiz, value = b.dataset.value;
+      if (!w) return;
+      switch (b.dataset.gww) {
+        case "close": this._gwWizClose(); return;
+        case "go": w.step = value; if (value === "listen") w.listenStart = this.now(); break;
+        case "back": w.step = { listen: "point", name: w.found ? "kind" : "listen", esphome: w.fromEsp32 ? "esp32" : "kind" }[w.step] || "kind"; w.fromEsp32 = false; break;
+        case "esp-next": w.step = "esphome"; w.fromEsp32 = true; this._gwWizLoad(); break;
+        case "pick": w.step = "name"; w.eui = value; w.found = false; w.manual = false; break;
+        case "manual": w.step = "name"; w.eui = ""; w.found = false; w.manual = true; break;
+        case "copy":
+          navigator.clipboard?.writeText(value).then(() => { b.textContent = "Copied"; setTimeout(() => { b.textContent = "Copy"; }, 1500); }).catch(() => {});
+          return;
+      }
+      this._renderGwWiz();
+    }
+    async _gwWizSave(form) {
+      const w = this._gwWiz, error = form.querySelector("[data-gww-error]"), button = form.querySelector("button[type=submit]");
+      if (!w) return;
+      error.hidden = true; button.disabled = true;
+      try {
+        const view = await this._hass.callWS({ type: "radioha/gateways/lorawan/save", eui: form.eui.value, name: form.name.value,
+          channel_plan: form.channel_plan.value, new: !w.edit });
+        this._gateways.set(view.key, view);
+        this._gwForce = true;
+        if (w.edit) { this._gwWizClose(); this._render(); return; }
+        w.step = "done"; w.key = view.key; w.addedAt = this.now();
+        this._tab = "gateways"; this._render(); this._renderGwWiz();
+      } catch (err) {
+        error.textContent = err.message || "Could not save the gateway."; error.hidden = false; button.disabled = false;
+      }
+    }
+    _renderGwWiz() {
+      const dialog = this.shadowRoot.getElementById("gw-wizard"), w = this._gwWiz;
+      if (!dialog || !w) return;
+      const now = this.now(), s = w.setup, port = s?.port ?? 1700;
+      const address = s?.address || "Home Assistant's IP address";
+      const copy = (v) => s?.address || v !== address ? ` <button type="button" class="chip" data-gww="copy" data-value="${esc(v)}">Copy</button>` : "";
+      const lwGateways = [...this._gateways.values()].filter((g) => g.lorawan);
+      let title = "Add a gateway", body, back = true;
+      if (w.step === "kind") {
+        back = false;
+        const found = this._pendingGw.length;
+        body = `<p>What do you have?</p><div class="pair-options">
+          <button data-gww="go" data-value="point"><b>A LoRaWAN gateway you bought</b><small>Dragino, RAK, LilyGO T-SX1302 or any other gateway that runs the Semtech packet forwarder</small></button>
+          <button data-gww="go" data-value="esp32"><b>An ESP32 board with a radio</b><small>A CC1101 for 433 MHz devices or an SX1276 for LoRa. It needs RadioHA firmware first</small></button>
+          <button data-gww="esp-next"><b>It is already in Home Assistant</b><small>Check which ESPHome devices RadioHA sees as gateways</small></button></div>
+          ${found ? `<div class="note">${found === 1 ? "One gateway is" : `${found} gateways are`} already sending to Home Assistant. <button type="button" class="chip" data-gww="go" data-value="listen">Show ${found === 1 ? "it" : "them"}</button></div>` : ""}`;
+      } else if (w.step === "point") {
+        const m = GATEWAY_MODELS[w.model] || GATEWAY_MODELS.other;
+        body = `<p>Step 1 of 3. Open the gateway's own settings page and point it at Home Assistant.</p>
+          <div class="cfg"><label for="gww-model">Gateway</label><select id="gww-model" data-gww-model>${Object.entries(GATEWAY_MODELS).map(([k, v]) => `<option value="${k}"${k === w.model ? " selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div>
+          <ol class="pair-list"><li>${esc(m.where)}</li><li>Enter these values:
+          <div class="kv gww-kv"><span>Server address</span><span class="mono">${esc(address)}${copy(address)}</span>
+          <span>Uplink port</span><span class="mono">${esc(port)}</span><span>Downlink port</span><span class="mono">${esc(port)}</span></div></li>
+          <li>${esc(m.plan)}</li><li>${esc(m.save)}</li></ol>
+          <div class="note">Type the address as numbers. A name such as homeassistant.local often does not work on a gateway.</div>
+          ${w.setupError ? `<div class="msg err">${esc(w.setupError)}</div>` : s && !s.listening ? `<div class="msg err">RadioHA could not open UDP port ${esc(port)} on Home Assistant, so no gateway can reach it. Check the Home Assistant log.</div>` : ""}
+          <div class="wt-actions"><button class="btn" data-gww="go" data-value="listen">Next: find the gateway</button></div>`;
+      } else if (w.step === "listen") {
+        const list = this._pendingGw, waited = now - (w.listenStart || now);
+        body = `<p>Step 2 of 3. ${list.length ? "Choose your gateway." : `Waiting for a gateway to send to ${esc(address)} port ${esc(port)}.`}</p>
+          ${list.length ? `<div class="pair-options">${list.map((p) => `<button data-gww="pick" data-value="${esc(p.eui)}"><b class="mono">${esc(p.eui)}</b><small>Sending from ${esc(p.ip)} · last heard ${ago(p.last_seen, now)}</small></button>`).join("")}</div>
+            <div class="note">The EUI is printed on the gateway's settings page, and often on its label.</div>`
+            : `<div class="gww-wait"><span class="pill idle"><b></b>Listening</span><span class="note">A gateway usually shows up within 30 seconds of saving its settings.</span></div>
+            ${waited > 60 ? `<div class="note"><b>Nothing yet.</b> Check these on the gateway:<ul class="pair-list"><li>Its settings were saved and applied.</li><li>The server address is ${esc(address)}, typed as numbers, not a name.</li><li>Both ports are ${esc(port)}.</li><li>It is set to Semtech UDP, not Basics Station or MQTT.</li><li>It is on the same network as Home Assistant, with no firewall between them.</li></ul></div>` : ""}`}
+          ${this._ignoredGw.length ? `<div class="note">${this._ignoredGw.length} ignored ${this._ignoredGw.length === 1 ? "gateway is" : "gateways are"} not listed. Stop ignoring ${this._ignoredGw.length === 1 ? "it" : "them"} at the bottom of the Gateways tab.</div>` : ""}
+          <div class="wt-actions"><button type="button" class="chip" data-gww="manual">Enter the EUI by hand</button></div>`;
+      } else if (w.step === "name") {
+        if (w.edit) { title = "Gateway settings"; back = false; }
+        const plans = s?.channel_plans || ["US915", ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `US915 sub-band ${n}`)];
+        const usual = w.plan || lwGateways[0]?.lorawan.channel_plan || "US915 sub-band 2";
+        const name = w.name ?? (w.eui ? `LoRaWAN gateway ${w.eui.slice(-4)}` : "");
+        body = `${w.edit ? "" : `<p>${w.found ? "" : "Step 3 of 3. "}Name the gateway and choose its channel plan.</p>`}
+          <form data-gww-form class="cfg" autocomplete="off">
+          <label for="gww-eui">Gateway EUI</label><input id="gww-eui" name="eui" class="mono" type="text" maxlength="40" value="${esc(w.eui || "")}" ${w.manual ? "required" : "readonly"} autocapitalize="off" spellcheck="false">
+          ${w.manual ? `<div class="note">16 characters (0–9, A–F), from the gateway's settings page or label. Dashes and colons are allowed.</div>` : ""}
+          <label for="gww-name">Name</label><input id="gww-name" name="name" type="text" maxlength="60" value="${esc(name)}" required>
+          <label for="gww-plan">Channel plan</label><select id="gww-plan" name="channel_plan">${plans.map((p) => `<option${p === usual ? " selected" : ""}>${esc(p)}</option>`).join("")}</select>
+          <div class="note">Choose the plan the gateway itself is set to. "US915" alone means all 64 channels.${lwGateways.length && !w.edit ? ` Your other LoRaWAN ${lwGateways.length === 1 ? "gateway uses" : "gateways use"} ${esc(lwGateways[0].lorawan.channel_plan)}.` : ""}</div>
+          <div class="msg err" role="status" data-gww-error hidden></div>
+          <div class="wt-actions"><button class="btn" type="submit">${w.edit ? "Save" : "Add gateway"}</button></div></form>`;
+      } else if (w.step === "done") {
+        back = false; title = "Gateway added";
+        const g = this._gateways.get(w.key), on = g && this._gwOnline(g, now);
+        body = g ? `<p><b>${esc(g.name)}</b> has been added. No restart is needed.</p>
+          <div class="kv"><span>Link to Home Assistant</span><span>${on ? `<span class="pill"><b></b>Online</span>` : now - w.addedAt > 45 ? "Not heard from yet. Check that the gateway is still powered and sending." : "Waiting for the gateway…"}</span>
+          <span>Radio packets</span><span>${g.packets ? `${g.packets.toLocaleString()} heard, the last ${ago(g.last_seen, now)}` : "None yet"}</span></div>
+          ${g.packets ? "" : `<div class="note">The count rises when a LoRaWAN device in range transmits. You can close this now; the gateway's card keeps counting.</div>`}
+          <div class="wt-actions"><button class="btn" data-gww="close">Done</button></div>` : `<p>The gateway was removed.</p>`;
+      } else if (w.step === "esp32") {
+        const repo = "https://github.com/sweitzja/radioha/blob/main";
+        body = `<p>An ESP32 gateway runs RadioHA's firmware, installed with ESPHome.</p>
+          <ol class="pair-list"><li>Take the file for your radio: <a href="${repo}/esphome/radioha-gateway.yaml" target="_blank" rel="noopener noreferrer">radioha-gateway.yaml</a> for a CC1101 (433 MHz: Lutron Caseta, WirelessTag), or <a href="${repo}/esphome/radioha-makerfabs.yaml" target="_blank" rel="noopener noreferrer">radioha-makerfabs.yaml</a> for an SX1276 or RFM95 (LoRa).</li>
+          <li>Change the pins to match your board. Wiring is in <a href="${repo}/docs/GATEWAY_DESIGN.md" target="_blank" rel="noopener noreferrer">GATEWAY_DESIGN.md</a> and <a href="${repo}/docs/LORA_GATEWAY.md" target="_blank" rel="noopener noreferrer">LORA_GATEWAY.md</a>.</li>
+          <li>Install it with ESPHome Device Builder.</li><li>Add the device when Home Assistant discovers it.</li></ol>
+          <div class="wt-actions"><button class="btn" data-gww="esp-next">Next: check it in Home Assistant</button></div>`;
+      } else {
+        const rows = s?.esphome || [], found = rows.filter((e) => e.gateway), others = rows.filter((e) => !e.gateway);
+        const row = (e) => {
+          const g = this._gateways.get(e.gateway), heard = g?.last_seen;
+          return `<div class="gww-row"><div class="h"><b>${esc(e.name)}</b><div class="sp"></div><span class="pill ${heard ? "" : "idle"}"><b></b>${heard ? "Working" : "No packet yet"}</span></div>
+            <div class="note">${heard ? `RadioHA gateway. Last packet ${ago(heard, now)}.` : "RadioHA gateway firmware found. It shows on the Gateways tab and counts packets once a device in range transmits."}</div></div>`;
+        };
+        body = `<p>RadioHA finds an ESP32 gateway by itself once its firmware is installed and the device has been added to Home Assistant through ESPHome. There is nothing to switch on.</p>
+          ${w.setupError ? `<div class="msg err">${esc(w.setupError)}</div>` : !s ? `<div class="note">Loading…</div>` : `<h4>Gateways found (${found.length})</h4>${found.map(row).join("") || `<div class="note">None yet. A gateway appears here within a few seconds of being added to Home Assistant.</div>`}
+          ${others.length ? `<details class="gw-ignored"><summary>${others.length} other ESPHome ${others.length === 1 ? "device" : "devices"} without RadioHA gateway firmware</summary><div class="note">${others.map((e) => esc(e.name)).join(" · ")}</div>
+            <div class="note">If your board is in this list, it is running different firmware. Install one of RadioHA's gateway files on it.</div></details>` : ""}
+          <div class="wt-actions"><a href="/config/integrations/integration/esphome">Open ESPHome in Home Assistant</a></div>`}
+          <div class="note">This list refreshes by itself.</div>`;
+      }
+      const html = `<div class="pair-head"><h2 id="gww-title">${title}</h2><button type="button" data-gww="close" class="pair-close" aria-label="Close">×</button></div>${body}${back ? `<div class="wt-actions"><button type="button" data-gww="back" class="chip">Back</button></div>` : ""}`;
+      if (html !== w.html) { w.html = html; dialog.innerHTML = html; }
+      if (!dialog.open) dialog.showModal();
+    }
     async _setGatewayPower(key) {
       const g = this._gateways.get(key), now = g?.lorawan?.tx_power ?? 14;
       const answer = window.prompt(`Reply power for ${g.name}, 0 to 27 dBm. The gateway's own settings decide which powers it can produce; higher reaches farther.`, now);
@@ -2814,6 +3021,10 @@
         if (s.soil_ph != null) out.push(`<span class="st">pH ${esc(s.soil_ph.toFixed(2))}</span>`);
         if (s.soil_ec != null) out.push(`<span class="st">EC ${esc(s.soil_ec.toFixed(2))} mS/cm</span>`);
         if (d.protocol === "lorawan" && s.lux != null) out.push(`<span class="st">${esc(s.lux.toFixed(2))} lx</span>`);
+        if (d.protocol === "lorawan" && s.sos) out.push(`<span class="st on">SOS</span>`);
+        if (d.protocol === "lorawan" && s.latitude != null && s.longitude != null) out.push(`<span class="st" title="Position the tracker reported${s.position_time ? " on " + esc(new Date(s.position_time * 1000).toLocaleString()) : ""}">${esc(Number(s.latitude).toFixed(5))}, ${esc(Number(s.longitude).toFixed(5))}</span>`);
+        if (d.protocol === "lorawan" && s.positioning && s.positioning !== "ok") out.push(`<span class="st" title="Why the tracker sent no position">No fix: ${esc(s.positioning)}</span>`);
+        if (d.protocol === "lorawan" && s.event && s.event !== "none" && !s.sos) out.push(`<span class="st">${esc(s.event)}</span>`);
         if (!out.length && d.protocol === "lorawan" && s.dev_addr) out.push(`<span class="st" title="DevAddr ${esc(s.dev_addr)}">Joined</span>`);
         if (d.kind === "wt_hub" && s.last) out.push(`<span class="gwn">${esc(s.last)}</span>`);
         return out.join(" ");
@@ -3168,8 +3379,8 @@
       ].map(([k, v, n]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n}</div></div>`).join("");
       const lwTab = this._hass?.user?.is_admin && (gws.some((g) => g.lorawan || g.radios?.espnow) || devs.some((d) => d.protocol === "lorawan"));
       if (this._tab === "lorawan" && !lwTab) this._tab = "devices";
-      $("tabs").innerHTML = [["devices", "Devices", devs.length], ["gateways", "Gateways", gws.length], ["protocols", "Protocols", null], ["airtime", "Airtime", null], ...(lwTab ? [["lorawan", "LoRaWAN traffic", null]] : []), ["packets", "Live packets", null]]
-        .map(([t, l, c]) => `<button data-t="${t}" class="${this._tab === t ? "on" : ""}">${l}${c != null ? `<span class="cnt">${c}</span>` : ""}</button>`).join("");
+      $("tabs").innerHTML = [["devices", "Devices", devs.length], ["gateways", "Gateways", gws.length, this._pendingGw.length], ["protocols", "Protocols", null], ["airtime", "Airtime", null], ...(lwTab ? [["lorawan", "LoRaWAN traffic", null]] : []), ["packets", "Live packets", null]]
+        .map(([t, l, c, p]) => `<button data-t="${t}" class="${this._tab === t ? "on" : ""}">${l}${c != null ? `<span class="cnt">${c}</span>` : ""}${p ? `<span class="cnt pend" title="Gateways sending to Home Assistant that have not been added">${p} pending</span>` : ""}</button>`).join("");
       ["devices", "gateways", "protocols", "airtime", "lorawan", "packets"].forEach((t) => { $(t).style.display = this._tab === t ? "" : "none"; });
       if (this._tab === "lorawan") this._lwRender();
 
@@ -3206,7 +3417,10 @@
 
       // gateways
       const gwBox = $("gateways"), editing = r.activeElement && gwBox.contains(r.activeElement);
-      if (this._gwForce || !editing) { this._gwForce = false; const slots = this._wtSlots(); gwBox.innerHTML = gws.length ? gws.map((g) => {
+      if (this._gwForce || !editing) { this._gwForce = false; const slots = this._wtSlots(); const gwAdmin = this._hass?.user?.is_admin;
+        const gwManage = (g) => g.lorawan && gwAdmin ? ` <button class="chip" data-gw-edit>Rename or change plan</button> <button class="chip" data-gw-remove>Remove</button>` : "";
+        const gwTop = `<div class="gw-wide gw-top">${gwAdmin ? `<button class="btn" data-gw-add>Add a gateway</button>` : ""}${this._pendingGw.length ? `<span class="note">${this._pendingGw.length === 1 ? "One gateway is" : `${this._pendingGw.length} gateways are`} sending to Home Assistant and waiting to be added.</span>` : ""}</div>`;
+        gwBox.innerHTML = gwTop + this._gwPendingHtml(now) + (gws.length ? gws.map((g) => {
         const on = this._gwOnline(g, now);
         const c = this._gwConfig(g), wt = c.protocol === "wirelesstag";
         const makerfabs = c.protocol === "makerfabs";
@@ -3233,7 +3447,7 @@
           <span>Reply power</span><span>${esc(g.lorawan.tx_power ?? 14)} dBm</span>
           <span>Last packet</span><span>${lastHtml(main)}</span>
           <span>Packets</span><span>${(main?.packets ?? 0).toLocaleString()}</span>${this._forwarderStats(g, now)}</div>
-          <div class="wt-actions">${joins}${this._hass.user?.is_admin ? ` <button class="chip" data-gw-power title="Power this gateway is asked to transmit replies with">Change reply power</button>` : ""}</div></section>
+          <div class="wt-actions">${joins}${this._hass.user?.is_admin ? ` <button class="chip" data-gw-power title="Power this gateway is asked to transmit replies with">Change reply power</button>` : ""}${gwManage(g)}</div></section>
           <section class="rsec" aria-label="ESP-NOW radio"><div class="rsec-h"><b>ESP-NOW</b><span>${channel ? `Channel ${channel} · ${(air.frequency / 1e6).toFixed(0)} MHz` : "2.4 GHz"}</span></div>
           <div class="kv"><span>System</span><span>LoRaWAN over ESP-NOW</span>
           <span>Last packet</span><span>${lastHtml(air)}</span>
@@ -3278,9 +3492,9 @@
           ${received.length ? `<div class="note">Last reception by radio</div><div class="radio">${received.map(([id, rd]) => `<span class="tag">${esc(id)}${rd.frequency ? ` · ${(rd.frequency / 1e6).toFixed(4)} MHz` : ""} · ${ago(rd.last_seen, now)}</span>`).join("")}</div>` : ""}
           ${this._gwFormHtml(g)}${wt ? this._wtGatewayHtml(g, slots, now) : ""}${!g.lorawan && (!makerfabs || this._scanSupported(g)) ? this._scanHtml(g, now) : ""}
           ${link ? `<div class="wt-actions"><button class="chip" data-gw-joins>LoRaWAN joins${pending ? ` (${pending} pending)` : ""}</button></div>` : ""}
-          ${g.lorawan ? `<div class="wt-actions"><button class="chip" data-gw-joins>LoRaWAN joins${pending ? ` (${pending} pending)` : ""}</button>${this._hass.user?.is_admin ? ` <button class="chip" data-gw-power title="Power this gateway is asked to transmit replies with">Change reply power</button>` : ""}</div>` : ""}
+          ${g.lorawan ? `<div class="wt-actions"><button class="chip" data-gw-joins>LoRaWAN joins${pending ? ` (${pending} pending)` : ""}</button>${this._hass.user?.is_admin ? ` <button class="chip" data-gw-power title="Power this gateway is asked to transmit replies with">Change reply power</button>` : ""}${gwManage(g)}</div>` : ""}
           ${g.ha_device_id ? `<div style="margin-top:12px"><a href="/config/devices/device/${esc(g.ha_device_id)}">Open gateway device →</a></div>` : ""}</div>`;
-      }).join("") : `<div class="empty">No gateway has reported a packet yet.</div>`; }
+      }).join("") : `<div class="empty gw-wide">No gateway has reported a packet yet.</div>`) + this._gwIgnoredHtml(); }
 
       // airtime
       this._renderAirtime(now);

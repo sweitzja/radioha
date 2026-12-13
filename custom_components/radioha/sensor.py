@@ -38,6 +38,7 @@ READINGS = {
     "soil_pore_ec": ("Soil pore water conductivity", SensorDeviceClass.CONDUCTIVITY, "mS/cm", "soil_pore_ec", False, 2),
     "soil_permittivity": ("Soil relative permittivity", None, None, "soil_permittivity", False, 2),
     "position": ("Radio position", None, PERCENTAGE, "position_pct", False, 0),
+    "light_level": ("Light level", None, PERCENTAGE, "light_pct", False, 0),
     "report_interval": ("Confirmed report interval", SensorDeviceClass.DURATION, UnitOfTime.SECONDS, "report_interval_s", True, 0),
 }
 

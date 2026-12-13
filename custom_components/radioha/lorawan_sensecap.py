@@ -98,3 +98,131 @@ def decode_s210x(model: str, port: int, payload: bytes) -> dict:
         elif channel and kind in _FIELDS:
             return {}
     return readings
+
+
+# ---- T1000 card trackers ------------------------------------------------------------------------------------------
+# Frame layouts follow Seeed's T1000 decoder at DECODER_REVISION. An uplink holds one or more frames, each a
+# one-byte ID followed by this many bytes. Multi-byte values are big-endian.
+_T1000_LENGTHS = {0x01: 46, 0x02: 15, 0x03: 31, 0x04: 9, 0x05: 4, 0x06: 21, 0x07: 41, 0x08: 34, 0x09: 17, 0x0A: 37,
+                  0x0B: 30, 0x0D: 4, 0x0F: 16, 0x10: 12, 0x11: 13, 0x1A: 27, 0x1B: 47, 0x1C: 40, 0x1D: 19}
+# Frames that open with event flags (3 bytes), a motion ID and the time of the fix, then these fields:
+# (offset of position, of the Wi-Fi scan, of the Bluetooth scan, of temperature and light, of acceleration, of battery).
+_T1000_REPORTS = {0x06: (8, None, None, 16, None, 20), 0x07: (None, 8, None, 36, None, 40),
+                  0x08: (None, None, 8, 29, None, 33), 0x09: (8, None, None, None, None, 16),
+                  0x0A: (None, 8, None, None, None, 36), 0x0B: (None, None, 8, None, None, 29),
+                  0x0F: (None, None, None, 8, None, 12), 0x10: (None, None, None, None, None, 8),
+                  0x1A: (8, None, None, 16, 20, 26), 0x1B: (None, 8, None, 36, 40, 46),
+                  0x1C: (None, None, 8, 29, 33, 39)}
+_T1000_EVENTS = ("started moving", "stopped moving", "motionless", "shock", "temperature", "light", "SOS", "button pressed")
+_T1000_SOS_BIT = 6
+_T1000_MODES = {0: "standby", 1: "periodic", 2: "event"}
+_T1000_POSITIONING = {
+    0: "ok", 1: "GNSS scan timed out", 2: "Wi-Fi scan timed out", 3: "Wi-Fi and GNSS scans timed out",
+    4: "GNSS and Wi-Fi scans timed out", 5: "Bluetooth scan timed out", 6: "Bluetooth and Wi-Fi scans timed out",
+    7: "Bluetooth and GNSS scans timed out", 8: "Bluetooth, Wi-Fi and GNSS scans timed out",
+    9: "location server could not use the GNSS scan", 10: "location server could not use the Wi-Fi scan",
+    11: "location server could not use the Bluetooth scan", 12: "accuracy too poor", 13: "time synchronisation failed",
+    14: "satellite almanac too old"}
+_T1000_ERRORS = {1: "could not get the time", 2: "satellite almanac too old", 3: "Doppler error"}
+
+
+def _t1000_signed(data: bytes) -> int:
+    return int.from_bytes(data, "big", signed=True)
+
+
+def _t1000_events(flags: bytes, readings: dict) -> None:
+    bits = int.from_bytes(flags, "big")
+    readings["event"] = ", ".join(name for bit, name in enumerate(_T1000_EVENTS) if bits >> bit & 1) or "none"
+    readings["sos"] = bool(bits >> _T1000_SOS_BIT & 1)
+
+
+def _t1000_sensors(data: bytes, readings: dict) -> None:
+    # 0x8000 marks a sensor the model does not have (the T1000-B has neither).
+    if data[:2] != b"\x80\x00":
+        readings["temperature"] = _t1000_signed(data[:2]) / 10
+    if data[2:4] != b"\x80\x00":
+        readings["light_pct"] = _t1000_signed(data[2:4])
+
+
+def _t1000_scan(data: bytes) -> int:
+    """How many access points or beacons a scan lists (each a MAC and a signal level; all FF is an empty slot)."""
+    return sum(data[at:at + 6] != b"\xff" * 6 for at in range(0, len(data), 7))
+
+
+def _t1000_battery(value: int, readings: dict) -> None:
+    if value <= 100:
+        readings["battery_pct"] = value
+
+
+def _t1000_intervals(mode: int, minutes: tuple[int, int, int], readings: dict) -> None:
+    readings["work_mode"] = _T1000_MODES.get(mode, str(mode))
+    if mode in _T1000_MODES and 1 <= minutes[mode] <= 10080:
+        readings["report_interval_s"] = minutes[mode] * 60
+
+
+def decode_t1000(port: int, payload: bytes) -> dict:
+    """Decode the stock uplinks of a T1000-A or T1000-B: position, battery, events and settings."""
+    if port in (192, 199):      # the radio stack's own messages, not tracker data
+        return {}
+    readings: dict = {}
+    at = 0
+    while at < len(payload):
+        kind = payload[at]
+        if kind == 0x0E:        # a piece of a raw satellite scan that only a location server can turn into a position
+            if at + 5 > len(payload):
+                break
+            at += 5 + payload[at + 4]
+            readings["position_source"] = "raw satellite scan"
+            continue
+        length = _T1000_LENGTHS.get(kind)
+        if length is None or at + 1 + length > len(payload):
+            break
+        data = payload[at + 1:at + 1 + length]
+        at += 1 + length
+        if kind in _T1000_REPORTS:
+            position, wifi, bluetooth, sensors, motion, battery_at = _T1000_REPORTS[kind]
+            _t1000_events(data[:3], readings)
+            taken = int.from_bytes(data[4:8], "big")
+            if position is not None:
+                longitude = _t1000_signed(data[position:position + 4]) / 1e6
+                latitude = _t1000_signed(data[position + 4:position + 8]) / 1e6
+                if abs(latitude) <= 90 and abs(longitude) <= 180 and (latitude or longitude):
+                    readings.update(latitude=latitude, longitude=longitude, position_time=taken,
+                                    position_source="GNSS", positioning="ok")
+            if wifi is not None:
+                readings.update(wifi_seen=_t1000_scan(data[wifi:wifi + 28]), position_source="Wi-Fi scan")
+            if bluetooth is not None:
+                readings.update(bluetooth_seen=_t1000_scan(data[bluetooth:bluetooth + 21]), position_source="Bluetooth scan")
+            if kind in (0x0F, 0x10):
+                readings["position_source"] = "raw satellite scan"
+            if sensors is not None:
+                _t1000_sensors(data[sensors:sensors + 4], readings)
+            if motion is not None:
+                for axis, name in enumerate(("accel_x", "accel_y", "accel_z")):
+                    readings[name] = _t1000_signed(data[motion + 2 * axis:motion + 2 * axis + 2])
+            _t1000_battery(data[battery_at], readings)
+        elif kind in (0x11, 0x1D):      # no position this time, and why
+            readings["positioning"] = _T1000_POSITIONING.get(data[0], f"failed ({data[0]})")
+            _t1000_events(data[1:4], readings)
+            _t1000_sensors(data[8:12], readings)
+            if kind == 0x1D:
+                for axis, name in enumerate(("accel_x", "accel_y", "accel_z")):
+                    readings[name] = _t1000_signed(data[12 + 2 * axis:14 + 2 * axis])
+            _t1000_battery(data[-1], readings)
+        elif kind in (0x01, 0x02):      # sent after joining: versions and settings
+            _t1000_battery(data[0], readings)
+            readings["firmware"] = f"{data[1]}.{data[2]}"
+            readings["hardware"] = f"{data[3]}.{data[4]}"
+            _t1000_intervals(data[5], tuple(int.from_bytes(data[at_:at_ + 2], "big") for at_ in (7, 9, 11)), readings)
+            readings["sos_mode"] = data[14]
+        elif kind == 0x04:
+            _t1000_intervals(data[0], tuple(int.from_bytes(data[at_:at_ + 2], "big") for at_ in (2, 4, 6)), readings)
+            readings["sos_mode"] = data[8]
+        elif kind == 0x05:              # heartbeat
+            _t1000_battery(data[0], readings)
+            readings["work_mode"] = _T1000_MODES.get(data[1], str(data[1]))
+            readings["sos_mode"] = data[3]
+        elif kind == 0x0D:
+            code = int.from_bytes(data, "big")
+            readings["positioning"] = _T1000_ERRORS.get(code, f"failed ({code})")
+    return readings

@@ -306,8 +306,10 @@ packets, devices heard in the last hour and its last packet.
 
 - **ESP32 gateways** (CC1101, SX127x) are ESPHome devices. Their radio settings are changed from the card and
   saved on the gateway, and their firmware is updated through ESPHome as usual.
-- **LoRaWAN gateways** are listed in `configuration.yaml` by EUI, each with a name, channel plan and reply power.
-  **Change reply power** sets the power RadioHA asks that gateway to answer with. The card shows the packet
+- **LoRaWAN gateways** are added from the panel with **Add a gateway**, each with a name and channel plan;
+  **Rename or change plan** and **Remove** are on the card and need no restart. A gateway that sends to Home
+  Assistant without having been added shows as a **pending** badge on the Gateways tab, where it can be added
+  or ignored; nothing it hears is used until then. **Change reply power** sets the power RadioHA asks that gateway to answer with. The card shows the packet
   forwarder's own counts for the last 24 hours (received, passed on, sent), an hourly chart, when it last reported
   and what share of its reports RadioHA acknowledged, which tells a dead radio apart from a dead network link.
 - **Different radios side by side.** A device page lists every gateway and says which ones cannot hear that device
@@ -336,7 +338,7 @@ packets, devices heard in the last hour and its last packet.
 1. **Find the gap.** Look for devices with a low link margin, or use the range-test button on an ESPHome node and
    walk it out until RadioHA stops answering.
 2. **Add a gateway there.** It needs power and a network path to Home Assistant (Wi-Fi or Ethernet), nothing else.
-   For LoRaWAN, add its EUI to `configuration.yaml`; for an ESP32 gateway, add it to Home Assistant through ESPHome.
+   For LoRaWAN, use **Add a gateway** on the Gateways tab; for an ESP32 gateway, add it to Home Assistant through ESPHome.
 3. **Leave the devices alone.** They are picked up by the new gateway on their next message. Within ten messages
    adaptive data rate has re-measured them.
 
@@ -502,27 +504,32 @@ Built and run on Home Assistant 2026.12. The LoRaWAN hub registration needs 2026
 
 ### A LoRaWAN gateway
 
-Point a Semtech UDP packet forwarder at Home Assistant and list the gateway in `configuration.yaml`:
+On the **Gateways** tab choose **Add a gateway** and follow the steps:
+
+1. The wizard shows the server address and port to enter on the gateway's own settings page (Semtech UDP packet
+   forwarder, port 1700 both ways).
+2. RadioHA listens, and lists the gateway as soon as it sends anything. Pick it; there is no EUI to type.
+3. Give it a name and choose its channel plan. It is in use at once, with no restart.
+
+A gateway that is already sending to Home Assistant shows as a **pending** badge on the Gateways tab and can be
+added or ignored from there. Only US915 has been used.
+
+RadioHA listens on UDP port 1700 on every address. To change that, add this to `configuration.yaml` and restart:
 
 ```yaml
 radioha:
   lorawan:
-    bind: 0.0.0.0            # address Home Assistant listens on
+    bind: 192.0.2.10         # address Home Assistant listens on
     port: 1700
-    gateways:
-      "0016c001f1500001":    # the gateway's 16-digit EUI
-        name: Attic gateway
-        channel_plan: US915
-        tx_power: 14
 ```
 
-Restart Home Assistant. Only US915 has been used.
+Gateways listed under `gateways:` by an older version are taken over once and can then be deleted from the file.
 
 ### An ESP32 gateway
 
-Flash one of the gateway YAML files with ESPHome, add the device to Home Assistant through the ESPHome
-integration, and in that integration's options for the device turn on **Allow the device to perform Home Assistant
-actions**. RadioHA finds the gateway by the events it fires. Wiring and settings:
+Flash one of the gateway YAML files with ESPHome and add the device to Home Assistant through the ESPHome
+integration. RadioHA finds the gateway by itself; **Add a gateway** on the Gateways tab lists the ESPHome devices
+it recognises as gateways. Wiring and settings:
 [docs/LORA_GATEWAY.md](docs/LORA_GATEWAY.md) and [docs/GATEWAY_DESIGN.md](docs/GATEWAY_DESIGN.md).
 
 ### An ESPHome node

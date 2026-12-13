@@ -110,14 +110,22 @@ class PacketForwarder(asyncio.DatagramProtocol):
         self, gateway_euis: Collection[str], on_contact: Callable[[str], None],
         on_reception: Callable[[str, Reception], None],
         on_stat: Callable[[str, dict], None] | None = None,
+        on_unknown: Callable[[str, str], None] | None = None,
     ) -> None:
         self.gateway_euis = frozenset(gateway_euis)
+        self.on_unknown = on_unknown     # (EUI, address) of a gateway that is not admitted; it gets no answer
         self.on_contact = on_contact
         self.on_reception = on_reception
         self.on_stat = on_stat
         self.transport: asyncio.DatagramTransport | None = None
         self._pull: dict[str, tuple[tuple[str, int], float]] = {}
         self._tx: dict[tuple[str, bytes], tuple[tuple[str, int], asyncio.Future[str]]] = {}
+
+    def set_gateways(self, gateway_euis: Collection[str]) -> None:
+        """Admit exactly these gateways from now on."""
+        self.gateway_euis = frozenset(gateway_euis)
+        for eui in [eui for eui in self._pull if eui not in self.gateway_euis]:
+            del self._pull[eui]
 
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:
         self.transport = transport
@@ -181,9 +189,11 @@ class PacketForwarder(asyncio.DatagramProtocol):
         if self.transport is None or not 12 <= len(data) <= 65507 or data[0] != PROTOCOL_VERSION:
             return
         eui = data[4:12].hex()
-        if eui not in self.gateway_euis:
-            return
         command = data[3]
+        if eui not in self.gateway_euis:
+            if self.on_unknown is not None and command in (PUSH_DATA, PULL_DATA):
+                self.on_unknown(eui, addr[0])
+            return
         if command == PULL_DATA and len(data) == 12:
             self._pull[eui] = (addr, time.monotonic())
             self.transport.sendto(data[:3] + bytes([PULL_ACK]), addr)

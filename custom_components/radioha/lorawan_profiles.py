@@ -190,6 +190,15 @@ PROFILES = {
     "dragino-lht65n": DeviceProfile("Dragino", "Temperature & Humidity Sensor", "LHT65N", _dragino_lht65),
 }
 
+for _model, _name, _description, _, _ in lorawan_sensecap._OTHER:
+    if _model in ("T1000-A", "T1000-B"):
+        PROFILES[lorawan_sensecap.profile_key(_model)] = DeviceProfile(
+            lorawan_sensecap.MANUFACTURER, _name, _model, lorawan_sensecap.decode_t1000,
+            description=_description, reports_partial=True,
+            deployment_notes="In Seeed's SenseCraft app set the platform to Other Platform before joining. "
+                             "Positions from GNSS are decoded; Wi-Fi and Bluetooth scans need a location service.",
+        )
+
 for _model, _name, _description, _, _ in lorawan_sensecap.S210X:
     PROFILES[lorawan_sensecap.profile_key(_model)] = DeviceProfile(
         lorawan_sensecap.MANUFACTURER, _name, _model,

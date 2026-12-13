@@ -465,6 +465,15 @@ class JoinManager:
         self.gateway_info = None           # gateway key -> (name, when it was last heard from), set by the hub
         self._started = time.time()
 
+    def set_gateway(self, eui: str, channel_plan: str, tx_power: int = 14) -> None:
+        """Add a packet-forwarder gateway, or change its channel plan, while running."""
+        self._plans[eui] = channel_plan
+        self._power[eui] = tx_power
+
+    def remove_gateway(self, eui: str) -> None:
+        self._plans.pop(eui, None)
+        self._power.pop(eui, None)
+
     @staticmethod
     def _is_link(eui: str) -> bool:
         return re.fullmatch(r"[0-9a-f]{16}", eui) is None
