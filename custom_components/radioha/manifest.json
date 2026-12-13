@@ -1,0 +1,14 @@
+{
+  "domain": "radioha",
+  "name": "RadioHA",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http", "frontend", "panel_custom", "websocket_api"],
+  "after_dependencies": ["lutron_caseta"],
+  "documentation": "https://github.com/sweitzja/radioha",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "requirements": ["quickjs-ng==0.18.0.2"],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

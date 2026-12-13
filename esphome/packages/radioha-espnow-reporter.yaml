@@ -1,0 +1,16 @@
+# On a sensor node. Set the channel here or inherit the associated Wi-Fi channel.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [radioha_reporter]
+
+espnow:
+
+radioha_reporter:
+  key: !secret radioha_node_key
+  fragment_spacing: 100ms
+  on_packet:
+    - espnow.broadcast:
+        data: !lambda return packet;
+        wait_for_sent: false

@@ -1,0 +1,26 @@
+# On an ESP32 gateway connected to Home Assistant's ESPHome integration.
+espnow:
+  id: radioha_espnow_receiver
+  on_unknown_peer: &radioha_receive
+    - if:
+        condition:
+          lambda: return size > 35 && size <= 115 && data[0] == 'R' && data[1] == 'H' && (data[2] == 0x11 || data[2] == 0x12);
+        then:
+          - homeassistant.event:
+              event: esphome.radioha_packet
+              data:
+                gateway: ${radioha_gateway_name}
+                radio: espnow
+                protocol: esphome_radio
+                rssi: !lambda return std::to_string(info.rx_ctrl->rssi);
+                data: !lambda |-
+                  char hex[2 * 115 + 1];
+                  return std::string(format_hex_to(hex, data, size));
+  on_broadcast: *radioha_receive
+  on_receive: *radioha_receive
+
+binary_sensor:
+  - platform: template
+    name: RadioHA ESP-NOW Ready
+    entity_category: diagnostic
+    lambda: return id(radioha_espnow_receiver).is_ready();

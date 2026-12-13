@@ -1,0 +1,12 @@
+# On a sensor node with one configured SX127x in LoRa packet mode.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [radioha_reporter]
+
+radioha_reporter:
+  key: !secret radioha_node_key
+  on_packet:
+    - sx127x.send_packet:
+        data: !lambda return packet;

@@ -1,0 +1,22 @@
+# Python and ESPHome build output
+__pycache__/
+*.pyc
+.esphome/
+secrets.yaml
+
+# Built firmware images and vendor firmware dumps
+artifacts/
+*.bin
+
+# Raw radio recordings
+captures/
+*.cu8
+
+# Names and rooms of one particular house (see radioha_seed.example.json)
+radioha_seed.json
+
+# Working notes
+RadioHA_Project_Handoff.md
+TODO.md
+docs/SESSION_HANDOFF_*.md
+docs/ACK_HANDOFF.md

@@ -1,0 +1,282 @@
+# Makerfabs SenseLora Soil Moisture (SLSM003, 915 MHz): a solar LoRaWAN node for RadioHA.
+# It joins through any LoRaWAN gateway that forwards to RadioHA (US915, sub-band 2 by default), reports the soil
+# probe and battery, and sleeps between reports. Hardware notes: docs/MAKERFABS_SENSELORA_SOIL.md.
+# Built with ESPHome 2025.12.2. With no app_key it starts on the open key (one-click approval in RadioHA) and then
+# agrees a private key over the air, kept in flash. Set app_key (32 hex digits) to type a key in RadioHA instead.
+# Flash through the six-pad header with a USB serial adapter; there is no Wi-Fi in this configuration.
+substitutions:
+  # How often it reports, chosen at every wake from the battery voltage (seconds). A battery on charge in the sun
+  # sits above full_volts, so the node reports fast by day and backs off by itself as the battery sags at night.
+  report_full: "60"       # at or above full_volts
+  report_good: "120"      # at or above good_volts
+  report_normal: "300"    # at or above normal_volts
+  report_low: "900"       # at or above low_volts
+  report_saving: "3600"   # below low_volts; also what RadioHA is told to expect at most
+  full_volts: "4.05"
+  good_volts: "3.90"
+  normal_volts: "3.75"
+  low_volts: "3.55"
+  # Raw probe readings for 0 % and 100 %. Set them on the node instead: wake it with the WIFI button, then
+  # double-click with the probe dry in air, or triple-click with it in water. The node keeps those in flash.
+  soil_dry_raw: "840"
+  soil_wet_raw: "500"
+
+esphome:
+  name: radioha-senselora-soil
+  friendly_name: SenseLora Soil
+  on_boot:
+    - priority: 600
+      then:
+        # The capacitive probe is driven by a square wave, as the factory firmware does with an I2S clock.
+        - output.set_level:
+            id: probe_drive
+            level: 50%
+        # Woken by the WIFI button: stay up half a minute for the calibration clicks.
+        - lambda: |-
+            const auto cause = esp_sleep_get_wakeup_cause();
+            if (cause == ESP_SLEEP_WAKEUP_EXT0 || cause == ESP_SLEEP_WAKEUP_EXT1) id(awake_until) = 30000;
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: UART0
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [radioha_lorawan]
+
+spi:
+  clk_pin: GPIO12
+  mosi_pin: GPIO11
+  miso_pin: GPIO13
+
+radioha_lorawan:
+  id: radioha_node
+  lora:
+    cs_pin: GPIO4
+    rst_pin: GPIO5
+    power_pin: GPIO21   # switches the LoRa module's supply
+    tx_power: 17
+  # app_key: !secret radioha_lorawan_app_key   # leave out to start on the open key and get a private key over the air
+  update_interval: ${report_full}s
+  longest_interval: ${report_saving}s
+  link_check_interval: 30min
+  # RadioHA picks the data rate: the node joins at SF9 (longest reach), is raised when its signal has room, and
+  # slows down by itself when answers stop. Set false to stay at data_rate (3 = SF7, 2 = SF8, 1 = SF9).
+  adaptive_data_rate: true
+  data_rate: 3
+  sub_band: 2
+
+output:
+  - platform: ledc
+    id: probe_drive
+    pin: GPIO48
+    frequency: 1536000Hz
+  - platform: gpio
+    id: status_led
+    pin:
+      number: GPIO17
+      inverted: true
+
+globals:
+  - id: soil_dry
+    type: int
+    restore_value: true
+    initial_value: "${soil_dry_raw}"
+  - id: soil_wet
+    type: int
+    restore_value: true
+    initial_value: "${soil_wet_raw}"
+  - id: sleep_seconds
+    type: uint32_t
+    initial_value: "${report_saving}"
+  - id: awake_until      # stay awake this long (ms since start) after the button, for the calibration clicks
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  - id: blink
+    mode: restart
+    parameters:
+      times: int
+    then:
+      - output.turn_off: status_led
+      - delay: 300ms
+      - repeat:
+          count: !lambda return times;
+          then:
+            - output.turn_on: status_led
+            - delay: 200ms
+            - output.turn_off: status_led
+            - delay: 250ms
+
+sensor:
+  - platform: template
+    name: Soil moisture
+    id: soil_moisture
+    unit_of_measurement: "%"
+    device_class: moisture
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: Battery
+    id: battery_level
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: Report interval
+    id: report_interval
+    unit_of_measurement: s
+    device_class: duration
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: adc
+    name: Soil probe raw
+    id: soil_probe
+    pin: GPIO9
+    attenuation: 12db
+    raw: true
+    unit_of_measurement: ""
+    icon: mdi:sine-wave
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    state_class: measurement
+    update_interval: 200ms
+    filters:
+      - median:
+          window_size: 5
+          send_every: 5
+          send_first_at: 5
+    on_value:
+      - lambda: |-
+          const float span = id(soil_wet) - id(soil_dry);
+          if (span != 0) {
+            id(soil_moisture).publish_state(clamp(100.0f * (x - id(soil_dry)) / span, 0.0f, 100.0f));
+          }
+  - platform: adc
+    name: Battery voltage
+    id: battery_voltage
+    pin: GPIO14
+    attenuation: 12db
+    device_class: voltage
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 200ms
+    filters:
+      - multiply: 2.0   # two 100k resistors halve the battery voltage
+      - median:
+          window_size: 5
+          send_every: 5
+          send_first_at: 5
+    on_value:
+      - lambda: |-
+          // Rough lithium cell curve, resting voltage to charge.
+          static const float CURVE[][2] = {{3.30, 0}, {3.50, 8}, {3.65, 25}, {3.75, 45}, {3.85, 62}, {4.00, 82}, {4.15, 100}};
+          float level = x <= CURVE[0][0] ? 0 : 100;
+          for (int i = 1; i < 7 && x > CURVE[0][0]; i++) {
+            if (x <= CURVE[i][0]) {
+              level = CURVE[i - 1][1] + (CURVE[i][1] - CURVE[i - 1][1]) * (x - CURVE[i - 1][0]) / (CURVE[i][0] - CURVE[i - 1][0]);
+              break;
+            }
+          }
+          id(battery_level).publish_state(level);
+          const uint32_t every = x >= ${full_volts} ? ${report_full} : x >= ${good_volts} ? ${report_good}
+              : x >= ${normal_volts} ? ${report_normal} : x >= ${low_volts} ? ${report_low} : ${report_saving};
+          if (every != id(sleep_seconds) || !id(report_interval).has_state()) {
+            ESP_LOGI("power", "Battery %.2f V: reporting every %u s", x, unsigned(every));
+            id(sleep_seconds) = every;
+            id(radioha_node).set_update_interval(every * 1000);   // link checks are counted against this
+            id(report_interval).publish_state(every);
+          }
+
+binary_sensor:
+  - platform: gpio
+    id: wifi_button
+    internal: true
+    pin:
+      number: GPIO1
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true
+    on_press:
+      - lambda: id(awake_until) = millis() + 30000;
+    on_multi_click:
+      # Hold the WIFI button for 5 seconds to drop the key agreed with RadioHA (after removing the node there).
+      - timing:
+          - ON for at least 5s
+        then:
+          - lambda: id(radioha_node).forget_key();
+      # Double-click with the probe dry in air: this reading is 0 %. The light blinks twice.
+      - timing:
+          - ON for at most 600ms
+          - OFF for at most 500ms
+          - ON for at most 600ms
+          - OFF for at least 600ms
+        then:
+          - lambda: |-
+              if (!id(soil_probe).has_state()) return;
+              id(soil_dry) = int(id(soil_probe).state);
+              global_preferences->sync();
+              ESP_LOGI("soil", "Dry (0 %%) is now %d", id(soil_dry));
+              id(blink).execute(2);
+      # Triple-click with the probe in water: this reading is 100 %. The light blinks three times.
+      - timing:
+          - ON for at most 600ms
+          - OFF for at most 500ms
+          - ON for at most 600ms
+          - OFF for at most 500ms
+          - ON for at most 600ms
+          - OFF for at least 600ms
+        then:
+          - lambda: |-
+              if (!id(soil_probe).has_state()) return;
+              id(soil_wet) = int(id(soil_probe).state);
+              global_preferences->sync();
+              ESP_LOGI("soil", "Wet (100 %%) is now %d", id(soil_wet));
+              id(blink).execute(3);
+
+# Sleep between reports. A press of the WIFI button wakes the node at once, for example right after approving it.
+deep_sleep:
+  id: nap
+  sleep_duration: ${report_saving}s
+  wakeup_pin:
+    number: GPIO1
+    mode: INPUT_PULLUP
+    inverted: true
+    allow_other_uses: true
+  wakeup_pin_mode: KEEP_AWAKE
+
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          // The light is on while the node is awake and still waiting to be let in.
+          const bool joined = id(radioha_node).is_joined();
+          if (id(blink).is_running() || millis() < id(awake_until)) {
+            return;                           // the button was pressed: stay up for calibration clicks
+          }
+          id(status_led).set_state(!joined);
+          // After power-on, a reset or the button, a node not yet let in keeps asking for three minutes, so an
+          // approval in RadioHA is picked up within seconds. On a timer wake it asks once and sleeps again.
+          if (!joined && millis() < 180000 && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) {
+            return;
+          }
+          if (id(radioha_node).can_sleep()) {
+            id(status_led).turn_off();
+            id(nap).set_sleep_duration(id(sleep_seconds) * 1000);
+            id(nap).begin_sleep(true);
+          }

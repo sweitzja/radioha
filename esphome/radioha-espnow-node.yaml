@@ -1,0 +1,97 @@
+# A sensor node with no Wi-Fi: it joins RadioHA with LoRaWAN messages carried over ESP-NOW and reports every
+# sensor below. Every RadioHA gateway that should hear it must use the same ESP-NOW channel.
+# Built with ESPHome 2025.12.2. With no app_key it starts on the open key (one-click approval in RadioHA) and then
+# agrees a private key over the air, kept in flash. Set app_key (32 hex digits) to type a key in RadioHA instead.
+substitutions:
+  radioha_channel: "1"
+
+esphome:
+  name: radioha-espnow-node
+  friendly_name: RadioHA ESP-NOW Node
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [radioha_lorawan]
+
+espnow:
+  id: radioha_espnow
+  channel: ${radioha_channel}
+  # A gateway this node has not been told about arrives as an unknown peer, so both triggers share one handler.
+  on_unknown_peer: &radioha_heard
+    - lambda: |-
+        // Frames from RadioHA gateways start with "RH" and 0x21.
+        if (size > 3 && data[0] == 'R' && data[1] == 'H' && data[2] == 0x21) id(radioha_node).receive(data + 3, size - 3);
+  on_broadcast: *radioha_heard
+
+radioha_lorawan:
+  id: radioha_node
+  # app_key: !secret radioha_lorawan_app_key   # leave out to start on the open key and get a private key over the air
+  update_interval: 5min
+  on_packet:
+    - espnow.broadcast:
+        data: !lambda |-
+          std::vector<uint8_t> frame{'R', 'H', 0x20};
+          frame.insert(frame.end(), packet.begin(), packet.end());
+          return frame;
+        wait_for_sent: false
+
+sensor:
+  # A made-up reading for testing: drifts slowly between about 19 and 23 °C.
+  - platform: template
+    name: Fake temperature
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: |-
+      return 21.0f + 2.0f * sinf(millis() / 600000.0f) + (int(random_uint32() % 21) - 10) / 100.0f;
+  - platform: uptime
+    name: Uptime
+    update_interval: 30s
+  - platform: internal_temperature
+    name: Chip temperature
+    update_interval: 30s
+
+binary_sensor:
+  - platform: gpio
+    name: Boot button
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+    on_multi_click:
+      # Hold for 5 seconds to drop the key agreed with RadioHA (after removing the node from RadioHA).
+      - timing:
+          - ON for at least 5s
+        then:
+          - lambda: id(radioha_node).forget_key();
+
+# Battery use: sleep between reports. The node wakes, reports, waits a moment for any command, and sleeps as soon as
+# it has nothing left to wait for (about 3 to 4 seconds awake). The session is kept, so a wake does not join again.
+# Set radioha_lorawan's update_interval to the sleep_duration, and give sensors a short update_interval so they have
+# a value soon after waking.
+# deep_sleep:
+#   id: nap
+#   sleep_duration: 5min
+#
+# interval:
+#   - interval: 100ms
+#     then:
+#       - lambda: |-
+#           if (id(radioha_node).can_sleep()) {
+#             id(nap).begin_sleep(true);
+#           }

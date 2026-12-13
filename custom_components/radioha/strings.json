@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "RadioHA",
+        "description": "Listen to RadioHA gateways (ESPHome devices that fire radioha_packet events). No settings are needed."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "RadioHA is already set up."
+    }
+  }
+}

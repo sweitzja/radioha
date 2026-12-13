@@ -1,0 +1,4 @@
+{
+  "lutron:01234567": {"name": "Hallway Motion Sensor", "area": "Hallway", "kind": "motion"},
+  "wirelesstag:abcd:1": {"name": "Freezer Tag", "area": "Garage", "kind": "wt_climate"}
+}

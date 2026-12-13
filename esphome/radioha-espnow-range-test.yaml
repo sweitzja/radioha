@@ -1,0 +1,138 @@
+# A sensor node with no Wi-Fi: it joins RadioHA with LoRaWAN messages carried over ESP-NOW and reports every
+# sensor below. Every RadioHA gateway that should hear it must use the same ESP-NOW channel.
+# Built with ESPHome 2025.12.2. With no app_key it starts on the open key (one-click approval in RadioHA) and then
+# agrees a private key over the air, kept in flash. Set app_key (32 hex digits) to type a key in RadioHA instead.
+substitutions:
+  radioha_channel: "1"
+
+# Range test: press the BOOT button (it also wakes the node from sleep). The node reports at once and asks RadioHA
+# for a link check. The orange LED is on while it waits, then:
+#   steady for 2 seconds  RadioHA answered (the reply came back, so the link works both ways)
+#   fast blinking         no answer
+# RadioHA's frame log for the node shows which gateways heard each press and how strongly.
+esphome:
+  name: radioha-espnow-node
+  friendly_name: RadioHA ESP-NOW Node
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) id(radioha_node).check_link();
+
+output:
+  - platform: gpio
+    id: status_led
+    pin:
+      number: GPIO21      # the XIAO's user LED, lit when the pin is low
+      inverted: true
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [radioha_lorawan]
+
+espnow:
+  id: radioha_espnow
+  channel: ${radioha_channel}
+  # A gateway this node has not been told about arrives as an unknown peer, so both triggers share one handler.
+  on_unknown_peer: &radioha_heard
+    - lambda: |-
+        // Frames from RadioHA gateways start with "RH" and 0x21.
+        if (size > 3 && data[0] == 'R' && data[1] == 'H' && data[2] == 0x21) id(radioha_node).receive(data + 3, size - 3);
+  on_broadcast: *radioha_heard
+
+radioha_lorawan:
+  id: radioha_node
+  # app_key: !secret radioha_lorawan_app_key   # leave out to start on the open key and get a private key over the air
+  update_interval: 1min
+  on_packet:
+    - espnow.broadcast:
+        data: !lambda |-
+          std::vector<uint8_t> frame{'R', 'H', 0x20};
+          frame.insert(frame.end(), packet.begin(), packet.end());
+          return frame;
+        wait_for_sent: false
+
+sensor:
+  # A made-up reading for testing: drifts slowly between about 19 and 23 °C.
+  - platform: template
+    name: Fake temperature
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 2s
+    lambda: |-
+      return 21.0f + 2.0f * sinf(millis() / 600000.0f) + (int(random_uint32() % 21) - 10) / 100.0f;
+  - platform: uptime
+    name: Uptime
+    update_interval: 30s
+  - platform: internal_temperature
+    name: Chip temperature
+    update_interval: 30s
+
+binary_sensor:
+  - platform: gpio
+    name: Boot button
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+      allow_other_uses: true
+    on_press:
+      - lambda: id(radioha_node).check_link();
+    on_multi_click:
+      # Hold for 5 seconds to drop the key agreed with RadioHA (after removing the node from RadioHA).
+      - timing:
+          - ON for at least 5s
+        then:
+          - lambda: id(radioha_node).forget_key();
+
+# Sleep between reports: wake, report, sleep as soon as the node has nothing left to wait for.
+deep_sleep:
+  id: nap
+  sleep_duration: 60s
+  wakeup_pin:
+    number: GPIO0
+    mode: INPUT_PULLUP
+    inverted: true
+    allow_other_uses: true
+  wakeup_pin_mode: KEEP_AWAKE
+
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          using Node = esphome::radioha_lorawan::Node;
+          static uint32_t shown = 0;          // when the result of a link test appeared
+          const auto test = id(radioha_node).link_test();
+          const uint32_t now = millis();
+          if (test == Node::LINK_WAITING) {
+            shown = 0;
+            id(status_led).turn_on();
+            return;
+          }
+          if (test != Node::LINK_NONE) {
+            if (shown == 0) shown = now;
+            const bool lit = test == Node::LINK_ANSWERED || ((now - shown) / 100) % 2 == 0;
+            if (now - shown < 2000) {
+              id(status_led).set_state(lit);
+              return;                         // stay awake while the result shows
+            }
+            id(status_led).turn_off();
+          }
+          if (id(radioha_node).can_sleep()) {
+            id(nap).begin_sleep(true);
+          }
