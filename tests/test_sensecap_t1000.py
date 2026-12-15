@@ -62,8 +62,12 @@ class T1000Tests(unittest.TestCase):
         self.assertEqual((readings["temperature"], readings["battery_pct"]), (25.0, 50))
 
     def test_heartbeat_and_settings(self):
-        self.assertEqual(decode("05" + "50" + "01" + "00" + "00"), {"battery_pct": 80, "work_mode": "periodic", "sos_mode": 0})
+        heartbeat = decode("05" + "50" + "01" + "00" + "00")
+        self.assertEqual(heartbeat.pop("_settings"), {"work_mode": "periodic", "sos_mode": 0, "positioning": 0})
+        self.assertEqual(heartbeat, {"battery_pct": 80, "work_mode": "periodic", "sos_mode": 0})
         settings = decode("02" + "5a" + "0105" + "0102" + "01" + "00" + "02d0" + "003c" + "0005" + "00" + "01")
+        self.assertEqual(settings.pop("_settings"), {"work_mode": "periodic", "sos_mode": 1, "positioning": 0,
+                                                     "heartbeat_minutes": 720, "periodic_minutes": 60, "event_minutes": 5})
         self.assertEqual(settings, {"battery_pct": 90, "firmware": "1.5", "hardware": "1.2", "work_mode": "periodic",
                                     "report_interval_s": 3600, "sos_mode": 1})
         self.assertEqual(decode("04" + "00" + "00" + "02d0" + "003c" + "0005" + "00")["report_interval_s"], 43200)

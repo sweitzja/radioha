@@ -132,6 +132,10 @@ class Tracker:
             sig["relay_rssi"], sig["relay_last"] = rssi, now
             return
         sig["rssi"], sig["last"] = rssi, now
+        if "base_packets" not in sig:
+            # Where this gateway's capture rate starts counting: the device's packet total and this gateway's own
+            # count just before this packet, so a gateway added later is not judged on packets sent before it.
+            sig["base_packets"], sig["base_count"] = max(dev.get("packets", 0) - 1, 0), sig.get("count", 0)
         avg = sig.get("avg")
         sig["avg"] = rssi if avg is None else round(avg * (1 - EWMA) + rssi * EWMA, 1)
         sig["count"] = sig.get("count", 0) + 1

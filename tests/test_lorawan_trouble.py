@@ -48,6 +48,15 @@ class TroubleTest(unittest.TestCase):
             "Heard through a before and after"])
         self.assertEqual(join.trouble_texts(b"\x02" * 20, at=0, recent=[], gateway="a", started=0), [])
 
+    def test_a_missed_check_forgets_the_lowered_power(self):
+        adr = {"dr": 3, "power": 10, "snr": [12.0, 13.0, 14.0], "snr2": [None, None, 9.0],
+               "pending": {"dr": 3, "power": 10, "what": "power", "waited": 0, "tries": 1}}
+        self.assertEqual(join.power_given_up(told(missed=1), adr), 10)
+        self.assertEqual(adr, {"dr": 3, "snr": [14.0], "snr2": [9.0]})
+        self.assertIsNone(join.power_given_up(told(missed=1), adr))               # already at full power
+        self.assertIsNone(join.power_given_up(told(restart=9), {"power": 10}))    # a restart alone keeps the session
+        self.assertIsNone(join.power_given_up(told(missed=2, rejoin=1), {"power": 10}))   # a new session starts fresh
+
 
 if __name__ == "__main__":
     unittest.main()

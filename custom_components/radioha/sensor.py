@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (LIGHT_LUX, PERCENTAGE, SIGNAL_STRENGTH_DECIBELS_MILLIWATT, EntityCategory,
-                                 UnitOfElectricPotential, UnitOfPressure, UnitOfTemperature, UnitOfTime)
+                                 UnitOfElectricPotential, UnitOfPrecipitationDepth, UnitOfPressure, UnitOfSpeed, UnitOfTemperature,
+                                 UnitOfTime, UnitOfVolumetricFlux)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -39,6 +40,17 @@ READINGS = {
     "soil_permittivity": ("Soil relative permittivity", None, None, "soil_permittivity", False, 2),
     "position": ("Radio position", None, PERCENTAGE, "position_pct", False, 0),
     "light_level": ("Light level", None, PERCENTAGE, "light_pct", False, 0),
+    "temperature_2": ("Temperature 2", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, "temperature_2", False, 1),
+    "temperature_3": ("Temperature 3", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, "temperature_3", False, 1),
+    "air_pressure": ("Air pressure", SensorDeviceClass.ATMOSPHERIC_PRESSURE, UnitOfPressure.KPA, "air_pressure_kpa", False, 2),
+    "wind_speed": ("Wind speed", SensorDeviceClass.WIND_SPEED, UnitOfSpeed.METERS_PER_SECOND, "wind_speed_ms", False, 1),
+    "wind_gust": ("Wind gust", SensorDeviceClass.WIND_SPEED, UnitOfSpeed.METERS_PER_SECOND, "wind_gust_ms", False, 1),
+    "wind_direction": ("Wind direction", None, "°", "wind_direction_deg", False, 0),
+    "rain_rate": ("Rain rate", SensorDeviceClass.PRECIPITATION_INTENSITY, UnitOfVolumetricFlux.MILLIMETERS_PER_HOUR, "rain_mm_h", False, 2),
+    "rain_total": ("Rain total", SensorDeviceClass.PRECIPITATION, UnitOfPrecipitationDepth.MILLIMETERS, "rain_accumulation_mm", False, 1),
+    "uv_index": ("UV index", None, None, "uv_index", False, 1),
+    "detections": ("Detections", None, None, "detections", False, 0),
+    "top_confidence": ("Top detection confidence", None, PERCENTAGE, "top_confidence_pct", False, 0),
     "report_interval": ("Confirmed report interval", SensorDeviceClass.DURATION, UnitOfTime.SECONDS, "report_interval_s", True, 0),
 }
 
@@ -55,7 +67,8 @@ def _wanted(dev: dict) -> list[str]:
                      if descriptor["kind"] != esphome_radio.BINARY]
     margin = ["link_margin"] if dev.get("protocol") in ("lorawan", "makerfabs") or any(
         "snr" in sig for sig in dev["signal"].values()) else []
-    return ["signal", "last_seen", *margin, *measurements]
+    room = ["room"] if "room" in dev["state"] else []
+    return ["signal", "last_seen", *margin, *room, *measurements]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -77,6 +90,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 entities.append(RadioHALastSeen(hub, key))
             elif suffix == "link_margin":
                 entities.append(RadioHALinkMargin(hub, key))
+            elif suffix == "room":
+                entities.append(RadioHARoom(hub, key))
             elif suffix.startswith("esphome_"):
                 entities.append(RadioHAESPHomeReading(hub, key, suffix))
             else:
@@ -120,6 +135,20 @@ class RadioHASignal(RadioHAEntity, SensorEntity):
         if snr:
             attributes["snr_db"] = snr
         return attributes
+
+
+class RadioHARoom(RadioHAEntity, SensorEntity):
+    """The place of the strongest named beacon or access point a tracker last heard. It stays until a report moves it."""
+
+    _attr_name = "Room"
+    _attr_icon = "mdi:map-marker-radius"
+
+    def __init__(self, hub: RadioHAHub, key: str) -> None:
+        super().__init__(hub, key, "room")
+
+    @property
+    def native_value(self) -> str | None:
+        return self.dev["state"].get("room")
 
 
 class RadioHALinkMargin(RadioHAEntity, SensorEntity):

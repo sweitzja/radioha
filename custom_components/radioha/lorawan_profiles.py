@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from inspect import getsource
 
-from . import battery, lorawan_sensecap
+from . import battery, lorawan_sensecap, lorawan_sensecap_ai, lorawan_sensecap_s21, lorawan_sensecap_t2000, lorawan_sensecap_trackers
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,19 @@ class DeviceProfile:
     encode_command: Callable[[dict], tuple[int, bytes]] | None = None
     deployment_notes: str = ""
     configuration: dict | None = None
+    # ---- What a device plugin can add. The device's card draws itself from these; a plugin ships no page code. ----
+    # Settings the device holds and reports back. Each is a field as in `configuration` (name, label, type and
+    # limits or options), plus optional "unit", "help" and "show_if" ({other setting: value}).
+    settings: tuple[dict, ...] = ()
+    # Turns the settings to change into commands: (changes, all values) -> [(port, bytes, names it sets), ...].
+    encode_settings: Callable[[dict, dict], list[tuple[int, bytes, tuple[str, ...]]]] | None = None
+    # One-off commands shown as buttons: {"name", "label", "help", "port", "payload" (hex)}.
+    actions: tuple[dict, ...] = ()
+    # The command that makes the device report its settings, sent after a change so the change can be confirmed.
+    refresh: tuple[int, bytes] | None = None
+    # A decoder can also return two reserved readings:
+    #   "_settings": {name: value}                    what the device says its settings are
+    #   "_scan": [{"mac", "rssi", "kind"}, ...]       beacons ("bluetooth") or access points ("wifi") it heard
 
 
 def native_formatter_sources(profile: DeviceProfile) -> tuple[str, str]:
@@ -196,8 +209,37 @@ for _model, _name, _description, _, _ in lorawan_sensecap._OTHER:
             lorawan_sensecap.MANUFACTURER, _name, _model, lorawan_sensecap.decode_t1000,
             description=_description, reports_partial=True,
             deployment_notes="In Seeed's SenseCraft app set the platform to Other Platform before joining. "
-                             "Positions from GNSS are decoded; Wi-Fi and Bluetooth scans need a location service.",
+                             "Positions from GNSS are decoded. Name the beacons and access points a Bluetooth or "
+                             "Wi-Fi scan hears to get the room the tracker is in.",
+            settings=lorawan_sensecap.T1000_SETTINGS, encode_settings=lorawan_sensecap.t1000_commands,
+            actions=lorawan_sensecap.T1000_ACTIONS, refresh=lorawan_sensecap.T1000_REFRESH,
         )
+
+# The rest of Seeed's catalog, each decoded as Seeed's own published decoder does.
+_TRACKER_NOTES = ("In Seeed's SenseCraft app set the platform to Other Platform before joining. "
+                  "Positions from GNSS are decoded; Wi-Fi and Bluetooth scans need a location service.")
+_SENSECAP_DECODERS = {
+    "S2100": (lorawan_sensecap_s21.decode_s2100, "Readings are numbered by channel, because their meaning depends on the sensor wired to the logger."),
+    "S2107": (lorawan_sensecap_s21.decode_s2107, ""),
+    "S2120": (lorawan_sensecap_s21.decode_s2120, ""),
+    "A1101": (lorawan_sensecap_ai.decode_a1101, ""),
+    "A1102": (lorawan_sensecap_ai.decode_a1102, ""),
+    "T1000-E": (lorawan_sensecap_trackers.decode_t1000e, _TRACKER_NOTES),
+    "T2000-A": (lorawan_sensecap_t2000.decode_t2000, _TRACKER_NOTES),
+    "T2000-B": (lorawan_sensecap_t2000.decode_t2000, _TRACKER_NOTES),
+    "T2000-C": (lorawan_sensecap_t2000.decode_t2000, _TRACKER_NOTES),
+    "WM1110": (lorawan_sensecap_trackers.decode_wm1110, "Decodes Seeed's tracker firmware. Satellite, Wi-Fi and Bluetooth scans need a location service to become a position."),
+}
+for _model, _name, _description, _, _ in lorawan_sensecap._OTHER:
+    if _model in _SENSECAP_DECODERS:
+        _decode, _notes = _SENSECAP_DECODERS[_model]
+        PROFILES[lorawan_sensecap.profile_key(_model)] = DeviceProfile(
+            lorawan_sensecap.MANUFACTURER, _name, _model, _decode, description=_description, reports_partial=True,
+            deployment_notes=_notes)
+for _key, _name, _description in lorawan_sensecap._GEN1:
+    PROFILES[f"sensecap-gen1-{_key}"] = DeviceProfile(
+        lorawan_sensecap.MANUFACTURER, _name, "Gen 1", lorawan_sensecap_ai.decode_gen1, description=_description,
+        reports_partial=True)
 
 for _model, _name, _description, _, _ in lorawan_sensecap.S210X:
     PROFILES[lorawan_sensecap.profile_key(_model)] = DeviceProfile(

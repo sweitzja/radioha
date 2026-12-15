@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.cmac import CMAC
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import battery, lorawan_codec, lorawan_configuration, lorawan_ota, lorawan_sensecap, makerfabs
+from . import battery, lorawan_codec, lorawan_configuration, lorawan_ota, lorawan_sensecap, makerfabs, places
 from .lorawan import LINK_RATE, Reception
 from .lorawan_dragino import DRAGINO_CATALOG, DRAGINO_DECODER_REVISION
 from .lorawan_milesight import MILESIGHT_CATALOG, MILESIGHT_CODEC_REVISION, MILESIGHT_TTN_CATALOG
@@ -41,6 +41,12 @@ _ADR_HISTORY = 20        # uplinks remembered
 _ADR_MIN_SAMPLES = 10    # uplinks heard before the first change
 _ADR_MIN_SAMPLES_DR0 = 2 # at DR0 a device can send only 11 bytes, often too few for its readings: act sooner
 _ADR_MARGIN_DB = 10      # kept in hand for fading
+# US915 TXPower index: the device's power limit is 30 dBm less 2 dB a step. A radio that cannot reach the limit
+# sends at its own maximum, so the first few steps often change nothing; the loop below simply keeps stepping.
+_POWER_MAX_INDEX = 14
+_POWER_DEFAULTS = {"mode": "auto", "reserve": 10, "second": False, "lowest": 10, "level": 0}
+_POWER_RAISE_AFTER = 3   # uplinks short of the reserve before power is raised again
+_POWER_HISTORY = 100     # transmit power changes kept for each device
 _STATUS_INTERVAL_S = 86_400   # ask each device for its battery and link margin once a day (DevStatusReq)
 _COMMAND_TRIES = 3            # sends of a command that needs the device's acknowledgement
 _NODE_COUNTER_BLOCK = 32   # radioha_lorawan nodes save their uplink counter to flash once per this many
@@ -95,18 +101,77 @@ for _model, _name, _description in MILESIGHT_TTN_CATALOG:
         "source": f"https://www.thethingsnetwork.org/device-repository/devices/milesight-iot/{_slug}/",
     }
 _DEFAULT_PROFILE_METADATA.update(lorawan_sensecap.catalog())
-for _key, _profile in PROFILES.items():
-    _entry = _DEFAULT_PROFILE_METADATA.setdefault(_key, {"manufacturer": _profile.manufacturer, "name": _profile.name,
-                                                         "model": _profile.model, "description": _profile.description,
-                                                         "deployment_notes": _profile.deployment_notes})
-    if _profile.configuration:
-        _entry["configuration"] = _profile.configuration
-    if _profile.interval:
-        _interval = _profile.interval
-        _entry["report_interval"] = {"fport": _interval.port, "fields": [
+
+
+def _catalog(key: str, profile) -> None:
+    entry = _DEFAULT_PROFILE_METADATA.setdefault(key, {"manufacturer": profile.manufacturer, "name": profile.name,
+                                                       "model": profile.model, "description": profile.description,
+                                                       "deployment_notes": profile.deployment_notes})
+    if profile.configuration:
+        entry["configuration"] = profile.configuration
+    if profile.interval:
+        interval = profile.interval
+        entry["report_interval"] = {"fport": interval.port, "fields": [
             {"name": "interval_minutes", "label": "Report interval (min)", "type": "integer",
-             "min": _interval.minimum_minutes, "max": _interval.maximum_minutes},
+             "min": interval.minimum_minutes, "max": interval.maximum_minutes},
         ]}
+
+
+for _key, _profile in PROFILES.items():
+    _catalog(_key, _profile)
+
+
+def register_profiles(profiles: dict) -> None:
+    """Add device plugins found at start-up. A plugin cannot replace a built-in profile."""
+    for key, profile in profiles.items():
+        if key in PROFILES or key in _DEFAULT_PROFILE_METADATA:
+            raise ValueError(f"A profile called {key} already exists.")
+    for key, profile in profiles.items():
+        PROFILES[key] = profile
+        _catalog(key, profile)
+
+
+def _plain(readings: dict) -> dict:
+    """Readings without the reserved ones (a scan, the device's settings), which are kept apart."""
+    return {name: value for name, value in readings.items() if not name.startswith("_")}
+
+
+def _setting_text(profile, name: str, value: object) -> str:
+    field = next((field for field in profile.settings if field["name"] == name), None)
+    if field is None:
+        return str(value)
+    if field["type"] == "select":
+        return next((option["label"] for option in field["options"] if option["value"] == value), str(value))
+    if field["type"] == "boolean":
+        return "on" if value else "off"
+    return f"{value} {field['unit']}" if field.get("unit") else str(value)
+
+
+def _setting_label(profile, name: str) -> str:
+    return next((field["label"] for field in profile.settings if field["name"] == name), name)
+
+
+def _plugin_note(device: dict, at: float, text: str, warn: bool = False) -> None:
+    """Add a line to the history of the device's own settings: every change asked for, and what came of it."""
+    entry = {"at": at, "text": text}
+    if warn:
+        entry["warn"] = True
+    history = device.setdefault("plugin", {}).setdefault("history", [])
+    history.append(entry)
+    del history[:-_POWER_HISTORY]
+
+
+def _command_note(device: dict, profile, command: dict, at: float) -> None:
+    """Record that the device acknowledged a settings command or a button's command, or never did."""
+    failed = command["status"] == "failed"
+    if command.get("settings") and profile:
+        what = ", ".join(_setting_label(profile, name) for name in command["settings"])
+    elif command.get("action") and profile:
+        what = next((action["label"] for action in profile.actions if action["name"] == command["action"]), command["action"])
+    else:
+        return
+    _plugin_note(device, at, f"The device did not acknowledge after {_COMMAND_TRIES} sends: {what}" if failed
+                 else f"The device acknowledged: {what}", warn=failed)
 
 
 def _mic(key: bytes, data: bytes) -> bytes:
@@ -233,16 +298,84 @@ def _mac_answers(reception: Reception, session: dict, counter: int, received_at:
         # The device answers every LinkADRReq of the block; all three bits must be set in each.
         if all(status == 7 for status in adr_status):
             adr["dr"] = pending["dr"]
+            if "power" in pending and pending["power"] != adr.get("power", 0):
+                adr["power"] = pending["power"]
+                adr["power_why"] = pending.get("why", "")
+                # Readings taken at the old power say nothing about the link at the new one.
+                adr["snr"], adr["snr2"] = [], []
+        elif pending.get("what") == "power":
+            adr["power_refused"] = True
         else:
             adr["refused"] = True
     return b"".join(answers.values())
 
 
-def _adr_request(reception: Reception, session: dict, sub_band) -> bytes:
-    """LinkADRReq commands that raise the device's data rate when its signal has room to spare.
+def power_settings(stored: dict | None) -> dict:
+    """A device's transmit power settings with the defaults filled in."""
+    return {**_POWER_DEFAULTS, **{key: value for key, value in (stored or {}).items() if key in _POWER_DEFAULTS}}
 
-    Only the data rate is raised (to DR3 at most, the fastest 125 kHz rate in US915); a device lowers it again by
-    itself if it stops hearing answers. Transmit power is left at the regional default.
+
+def _power_target(adr: dict, stored: dict | None, data_rate: str) -> tuple[int, str] | None:
+    """The TXPower index the device should be at and why, or None to leave it alone.
+
+    Automatic mode is a closed loop on the signal-to-noise ratio above the floor for the data rate: power comes down
+    2 dB a step while even the worst recent uplink keeps the reserve, and goes back up when the reserve is lost.
+    """
+    if adr.get("power_refused"):
+        return None
+    settings = power_settings(stored)
+    level = adr.get("power", 0)
+    if settings["mode"] == "off":
+        return 0, "power management was switched off"
+    if settings["mode"] == "fixed":
+        return max(0, min(_POWER_MAX_INDEX, settings["level"])), "a fixed limit is set"
+    lowest = max(0, min(_POWER_MAX_INDEX, settings["lowest"]))
+    where = "second-strongest gateway" if settings["second"] else "strongest gateway"
+    if level > lowest:
+        return lowest, "the lowest limit allowed was raised"
+    readings = adr.get("snr2" if settings["second"] else "snr", [])
+    # A gateway that did not hear the uplink at all counts as right at the floor.
+    spare = [(_DEMOD_SNR[data_rate] if reading is None else reading) - _DEMOD_SNR[data_rate] - settings["reserve"]
+             for reading in readings]
+    if len(spare) >= _POWER_RAISE_AFTER:
+        # The middle one of the last three, so a single bad or missed uplink changes nothing.
+        short = sorted(spare[-_POWER_RAISE_AFTER:])[_POWER_RAISE_AFTER // 2]
+        if short <= -2 and level:
+            return max(0, level - int(-short // 2)), (
+                f"the last {_POWER_RAISE_AFTER} reports were {round(-short, 1)} dB short of the {settings['reserve']} dB"
+                f" reserve at the {where}")
+    if len(spare) >= _ADR_MIN_SAMPLES and (room := min(spare[-_ADR_MIN_SAMPLES:])) >= 2 and level < lowest:
+        return min(lowest, level + int(room // 2)), (
+            f"the weakest of the last {_ADR_MIN_SAMPLES} reports was {round(room, 1)} dB above the {settings['reserve']} dB"
+            f" reserve at the {where}")
+    return None
+
+
+def _link_adr(dr: int, power: int, sub_band) -> bytes:
+    """LinkADRReq commands that set a data rate and TXPower index and keep the network's channels on."""
+    rate = bytes([dr << 4 | power])
+    everything = b"\x03" + rate + b"\xff\x00\x61"                 # every 125 kHz channel on, all eight 500 kHz ones
+    bands = _bands(sub_band)
+    if bands is None:
+        return everything
+    # First switch every 125 kHz channel off and pick the 500 kHz ones, then enable each sub-band's eight channels.
+    # The gateways' sub-bands are all kept on, so a change never takes a device away from a gateway.
+    banks = [band - 1 for band in bands]
+    blocks = b"\x03" + rate + sum(1 << bank for bank in banks).to_bytes(2, "little") + b"\x71"
+    for group in sorted({bank // 2 for bank in banks}):
+        narrow = sum(0xFF << (8 * (bank % 2)) for bank in banks if bank // 2 == group)
+        blocks += b"\x03" + rate + narrow.to_bytes(2, "little") + bytes([(group << 4) | 1])
+    return blocks if len(blocks) <= 15 else everything            # MAC commands in a frame header are limited to 15 bytes
+
+
+def _adr_request(reception: Reception, session: dict, sub_band, power: dict | None = None,
+                 second_snr: float | None = None) -> bytes:
+    """LinkADRReq commands that raise the device's data rate when its signal has room to spare, and after that
+    set its transmit power as the device's power settings ask.
+
+    The data rate is only raised (to DR3 at most, the fastest 125 kHz rate in US915); a device lowers it again by
+    itself if it stops hearing answers, after first going back to full power. Transmit power stays at the regional
+    default unless the device's settings say otherwise. second_snr is the second-best gateway's reading.
     """
     frame = reception.payload
     current = _UPLINK_DR.get(reception.data_rate)
@@ -252,18 +385,25 @@ def _adr_request(reception: Reception, session: dict, sub_band) -> bytes:
     history = adr.setdefault("snr", [])
     history.append(round(reception.snr, 1))
     del history[:-_ADR_HISTORY]
+    others = adr.setdefault("snr2", [])
+    others.append(None if second_snr is None else round(second_snr, 1))
+    del others[:-_ADR_HISTORY]
     adr["needed"] = _ADR_MIN_SAMPLES_DR0 if current == 0 else _ADR_MIN_SAMPLES
     if adr.get("refused"):
         return b""
     pending = adr.get("pending")
-    if pending is None and current < adr.get("dr", 0):
+    if (pending is None or pending.get("what") == "power") and current < adr.get("dr", 0):
         # The device went slower by itself: it stopped hearing answers. Measure afresh before raising it again.
+        pending = adr.pop("pending", None) and None               # a power request it never heard is void
         adr["dr"] = current
         adr["lowered"] = adr.get("lowered", 0) + 1
         adr["lowered_dr"] = current
+        adr.pop("power", None)                                    # it went back to full power before slowing
         del history[:-1]
+        del others[:-1]
     if pending is not None:
-        if current >= pending["dr"]:
+        only_power = pending.get("what") == "power"
+        if not only_power and current >= pending["dr"]:
             adr["dr"] = adr.pop("pending")["dr"]
             pending = None
         else:
@@ -272,31 +412,40 @@ def _adr_request(reception: Reception, session: dict, sub_band) -> bytes:
                 return b""
             if pending["tries"] >= 3:
                 del adr["pending"]
-                adr["refused"] = True
+                adr["power_refused" if only_power else "refused"] = True
                 return b""
     needed = adr["needed"] = _ADR_MIN_SAMPLES_DR0 if current == 0 else _ADR_MIN_SAMPLES
-    if len(history) < needed:
+    level = adr.get("power", 0)
+    tries = pending["tries"] + 1 if pending else 1
+    target = current
+    if len(history) >= needed:
+        # With a full history the best reading is used; with only a few, the worst, so one lucky packet decides nothing.
+        basis = max(history) if len(history) >= _ADR_MIN_SAMPLES else min(history)
+        margin = basis - _DEMOD_SNR[reception.data_rate] - _ADR_MARGIN_DB
+        target = min(_ADR_MAX_DR, current + int(margin // 3))
+    if target > current:
+        adr["pending"] = {"dr": target, "waited": 0, "tries": tries}
+        return _link_adr(target, level, sub_band)
+    wanted, why = (_power_target(adr, power, reception.data_rate) if current == _ADR_MAX_DR else None) or (None, "")
+    if wanted is None or wanted == level:
+        if pending is not None and pending.get("what") == "power":
+            del adr["pending"]                                    # no longer wanted
         return b""
-    # With a full history the best reading is used; with only a few, the worst, so one lucky packet decides nothing.
-    basis = max(history) if len(history) >= _ADR_MIN_SAMPLES else min(history)
-    margin = basis - _DEMOD_SNR[reception.data_rate] - _ADR_MARGIN_DB
-    target = min(_ADR_MAX_DR, current + int(margin // 3))
-    if target <= current:
-        return b""
-    adr["pending"] = {"dr": target, "waited": 0, "tries": pending["tries"] + 1 if pending else 1}
-    rate = bytes([target << 4])                                   # TXPower 0, the regional default
-    everything = b"\x03" + rate + b"\xff\x00\x61"                 # every 125 kHz channel on, all eight 500 kHz ones
-    bands = _bands(sub_band)
-    if bands is None:
-        return everything
-    # First switch every 125 kHz channel off and pick the 500 kHz ones, then enable each sub-band's eight channels.
-    # The gateways' sub-bands are all kept on, so raising the rate never takes a device away from a gateway.
-    banks = [band - 1 for band in bands]
-    blocks = b"\x03" + rate + sum(1 << bank for bank in banks).to_bytes(2, "little") + b"\x71"
-    for group in sorted({bank // 2 for bank in banks}):
-        narrow = sum(0xFF << (8 * (bank % 2)) for bank in banks if bank // 2 == group)
-        blocks += b"\x03" + rate + narrow.to_bytes(2, "little") + bytes([(group << 4) | 1])
-    return blocks if len(blocks) <= 15 else everything            # MAC commands in a frame header are limited to 15 bytes
+    adr["pending"] = {"dr": current, "power": wanted, "what": "power", "why": why, "waited": 0, "tries": tries}
+    return _link_adr(current, wanted, sub_band)
+
+
+def _power_note(device: dict, at: float, text: str, dbm: int | None = None, was_dbm: int | None = None,
+                warn: bool = False) -> None:
+    """Add a line to the device's transmit power history: every change, with its reason, and every settings change."""
+    entry = {"at": at, "text": text}
+    if dbm is not None:
+        entry.update(dbm=dbm, was_dbm=was_dbm)
+    if warn:
+        entry["warn"] = True
+    history = device.setdefault("tx_history", [])
+    history.append(entry)
+    del history[:-_POWER_HISTORY]
 
 
 def _rate_name(dr: int) -> str:
@@ -324,6 +473,22 @@ def _event(device: dict, dev_eui: str, text: str, *, warn: bool = False, at: flo
 
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def power_given_up(told: bytes, adr: dict) -> int | None:
+    """Forget a lowered transmit power when a node reports a missed check in this session; return the old power step.
+
+    A missed check sends the node back to full power before it slows. When that alone was enough its data rate never
+    changes, so this report is the only sign: the signal is measured afresh and the power stepped down again.
+    """
+    if len(told) < 20 or not told[3] or told[19] or not adr.get("power"):
+        return None
+    before = adr.pop("power")
+    if adr.get("pending", {}).get("what") == "power":
+        del adr["pending"]
+    for series in ("snr", "snr2"):
+        del adr.get(series, [])[:-1]
+    return before
 
 
 def trouble_texts(body: bytes, *, at: float, recent: list, gateway: str, started: float,
@@ -753,7 +918,9 @@ class JoinManager:
         if profile and profile.reports_partial and "profile_readings" in device:
             readings.update(device["profile_readings"])
         elif profile and sample:
-            readings.update(profile.decode(sample["port"], bytes.fromhex(sample["payload"])))
+            readings.update(_plain(profile.decode(sample["port"], bytes.fromhex(sample["payload"]))))
+        if room := device.get("room", {}).get("name"):
+            readings["room"] = room
         return readings
 
     def _profile_catalog(self) -> dict[str, dict]:
@@ -927,12 +1094,198 @@ class JoinManager:
                 "configuration": {**definition, "request": {**command_view, "values": command_values} if command_values else None}
                 if definition else None,
                 "data_rate": self._rate_view(device["active"]),
+                "tx_power": self._power_view(device),
+                "plugin": self._plugin_view(device, selected, readings),
+                "location": self._location_view(device),
                 "events": device.get("events", [])[::-1],
                 "device_status": self.device_status(dev_eui),
                 "readings": readings, "interval": {
                     "min": interval.minimum_minutes, "max": interval.maximum_minutes,
                     "request": interval_request,
                 } if interval else None}
+
+    @staticmethod
+    def _plugin_view(device: dict, profile, readings: dict) -> dict | None:
+        """The device's own settings and buttons, as its plugin declares them, and where each change stands."""
+        if profile is None or not (profile.settings or profile.actions):
+            return None
+        plugin = device.get("plugin", {})
+        reported, told_at = plugin.get("reported", {}), plugin.get("told_at", {})
+        current = device.get("formatter_request")
+        open_commands = [*reversed(device.get("downlinks", [])), *([current] if current else [])]
+        commands = [*open_commands, *reversed(device.get("downlink_log", []))]
+        wanted = {}
+        for name, value in plugin.get("wanted", {}).items():
+            command = next((command for command in commands
+                            if name in command.get("settings", {}) and command["settings"][name] == value), None)
+            state = command["status"] if command else "queued"
+            if state == "acknowledged" and told_at.get(name, 0) > command.get("synced_at", 0):
+                state = "differs"       # the device has reported since, and still says something else
+            wanted[name] = {"value": value, "state": state, "tries": command.get("tries", 1) if command else 1}
+        busy = {command["action"] for command in open_commands
+                if command.get("action") and command["status"] in ("queued", "sent")}
+        return {"fields": list(profile.settings), "editable": profile.encode_settings is not None,
+                "actions": [{"name": action["name"], "label": action["label"], "help": action.get("help", ""),
+                             "pending": action["name"] in busy} for action in profile.actions],
+                "reported": reported, "reported_at": plugin.get("reported_at"), "wanted": wanted,
+                "max_tries": _COMMAND_TRIES, "wait_s": readings.get("report_interval_s"),
+                "history": plugin.get("history", [])[::-1]}
+
+    def _location_view(self, device: dict) -> dict | None:
+        """The room a tracker is in, the transmitters it last heard, and every transmitter the user has named."""
+        scan, room = device.get("scan"), device.get("room")
+        if not scan and not room:
+            return None
+        named = self._data.get("places", {})
+        return {"room": {key: room[key] for key in ("name", "since", "seen_at", "pending") if key in room} if room else None,
+                "scan": {"at": scan["at"], "seen": [{**entry, "name": named.get(entry["mac"], {}).get("name"),
+                                                      "offset": named.get(entry["mac"], {}).get("offset", 0)}
+                                                     for entry in scan["seen"]]} if scan else None,
+                "history": room.get("history", [])[::-1] if room else [],
+                "places": sorted(({"mac": mac, "name": place["name"], "offset": place.get("offset", 0)}
+                                  for mac, place in named.items()), key=lambda place: (place["name"].casefold(), place["mac"]))}
+
+    def _enqueue(self, device: dict, fport: int, body: bytes, **tags) -> None:
+        waiting = device.setdefault("downlinks", [])
+        if len(waiting) >= _DOWNLINK_QUEUE:
+            raise ValueError(f"{_DOWNLINK_QUEUE} commands are already waiting for this device.")
+        self._last_id = max(time.time_ns(), getattr(self, "_last_id", 0) + 1)
+        waiting.append({"fport": fport, "payload": body.hex(), "status": "queued", "id": self._last_id,
+                        "confirm": True, "queued_at": time.time(), **tags})
+
+    def _queue_settings(self, device: dict, profile) -> None:
+        """Replace the settings commands not yet sent with ones for everything still wanted."""
+        def unsent(command: dict) -> bool:
+            return command["status"] == "queued" and bool(command.get("settings") or command.get("refresh"))
+
+        current = device.get("formatter_request")
+        if current and unsent(current):
+            del device["formatter_request"]
+            current = None
+        device["downlinks"] = [command for command in device.get("downlinks", []) if not unsent(command)]
+        plugin = device.setdefault("plugin", {})
+        flying = current.get("settings", {}) if current and current["status"] == "sent" else {}
+        todo = {name: value for name, value in plugin.get("wanted", {}).items() if flying.get(name, object()) != value}
+        if todo:
+            for fport, body, names in profile.encode_settings(todo, {**plugin.get("reported", {}), **plugin["wanted"]}):
+                self._enqueue(device, fport, body, settings={name: todo[name] for name in names})
+            if profile.refresh:
+                self._enqueue(device, *profile.refresh, refresh=True)
+        if not device["downlinks"]:
+            del device["downlinks"]
+        self._promote(device)
+
+    async def async_set_plugin_settings(self, dev_eui: str, values: dict) -> None:
+        """Ask a device to change settings its plugin declares. Each stays wanted until the device reports it."""
+        async with self._lock:
+            data = deepcopy(self._data)
+            device = data.get("devices", {}).get(dev_eui)
+            if device is None or "active" not in device:
+                raise ValueError("This device has no active LoRaWAN session.")
+            profile = PROFILES.get(device.get("profile"))
+            if profile is None or profile.encode_settings is None:
+                raise ValueError("This device's profile has no settings to change.")
+            fields = {field["name"]: field for field in profile.settings}
+            if not values or values.keys() - fields.keys():
+                raise ValueError("Choose settings this device has.")
+            for name, value in values.items():
+                if not lorawan_configuration._valid_value(fields[name], value):
+                    raise ValueError(f"Enter a valid value for {fields[name]['label']}.")
+            plugin = device.setdefault("plugin", {})
+            reported, wanted = plugin.get("reported", {}), plugin.setdefault("wanted", {})
+            at = time.time()
+            for name, value in values.items():
+                label = fields[name]["label"]
+                if name in reported and reported[name] == value:
+                    if wanted.pop(name, None) is not None:
+                        _plugin_note(device, at, f"Change withdrawn. {label} stays: {_setting_text(profile, name, value)}")
+                elif wanted.get(name, object()) != value:
+                    before = _setting_text(profile, name, reported[name]) if name in reported else "not known"
+                    wanted[name] = value
+                    _plugin_note(device, at, f"Asked for {label}: {before} → {_setting_text(profile, name, value)}")
+            self._queue_settings(device, profile)
+            await self._commit(data)
+            class_c = bool(device.get("class_c"))
+        if class_c:
+            self._spawn(self._send_class_c(dev_eui))
+
+    async def async_run_action(self, dev_eui: str, name: str) -> None:
+        """Queue the command behind one of the buttons a device's plugin declares."""
+        async with self._lock:
+            data = deepcopy(self._data)
+            device = data.get("devices", {}).get(dev_eui)
+            if device is None or "active" not in device:
+                raise ValueError("This device has no active LoRaWAN session.")
+            profile = PROFILES.get(device.get("profile"))
+            action = next((action for action in profile.actions if action["name"] == name), None) if profile else None
+            if action is None:
+                raise ValueError("This device has no such command.")
+            current = device.get("formatter_request")
+            if any(command.get("action") == name and command["status"] in ("queued", "sent")
+                   for command in [*device.get("downlinks", []), *([current] if current else [])]):
+                raise ValueError("That is already waiting for the device.")
+            self._enqueue(device, action["port"], bytes.fromhex(action["payload"]), action=name)
+            self._promote(device)
+            _plugin_note(device, time.time(), f"Asked: {action['label']}")
+            await self._commit(data)
+            class_c = bool(device.get("class_c"))
+        if class_c:
+            self._spawn(self._send_class_c(dev_eui))
+
+    def _settings_told(self, device: dict, profile, told: dict, at: float) -> None:
+        """Take in the settings a device reported: confirm what was asked, and note what changed by itself."""
+        plugin = device.setdefault("plugin", {})
+        reported, wanted = plugin.setdefault("reported", {}), plugin.get("wanted", {})
+        for name, value in told.items():
+            text = _setting_text(profile, name, value)
+            if name in wanted:
+                if wanted[name] == value:
+                    del wanted[name]
+                    _plugin_note(device, at, f"Confirmed by the device. {_setting_label(profile, name)}: {text}")
+            elif name in reported and reported[name] != value:
+                _plugin_note(device, at, f"Changed on the device itself. {_setting_label(profile, name)}: "
+                                         f"{_setting_text(profile, name, reported[name])} → {text}", warn=True)
+            reported[name] = value
+            plugin.setdefault("told_at", {})[name] = at
+        plugin["reported_at"] = at
+
+    @staticmethod
+    def _located(data: dict, device: dict, dev_eui: str, seen: list[dict] | None, at: float) -> None:
+        """Take in a tracker's position report: keep the scan, and work out the room from the named transmitters."""
+        named = data.get("places", {})
+        if seen is not None:
+            device["scan"] = {"at": at, "seen": seen}
+        if "room" not in device and (not named or seen is None):
+            return
+        if line := places.update(device.setdefault("room", {}), seen or [], named, at):
+            _event(device, dev_eui, line, at=at)
+
+    async def async_set_place(self, mac: str, name: str, offset: int = 0) -> list[str]:
+        """Name the place a beacon or access point sits in, or forget it with an empty name. Returns the trackers affected."""
+        mac, name = places.address(mac), (name or "").strip()
+        if len(name) > 40 or name.casefold() == places.AWAY.casefold():
+            raise ValueError("Give the place a name of up to 40 characters, other than Away.")
+        if not -30 <= offset <= 30:
+            raise ValueError("Correct a transmitter's signal by at most 30 dB either way.")
+        async with self._lock:
+            data = deepcopy(self._data)
+            named = data.setdefault("places", {})
+            if name:
+                named[mac] = {"name": name, **({"offset": offset} if offset else {})}
+            elif named.pop(mac, None) is None:
+                raise ValueError("That transmitter has no name.")
+            affected = []
+            at = time.time()
+            for dev_eui, device in data.get("devices", {}).items():
+                if (scan := device.get("scan")) is None:
+                    continue
+                affected.append(dev_eui)
+                if not named:
+                    device.pop("room", None)
+                elif line := places.update(device.setdefault("room", {}), scan["seen"], named, at, settle=False):
+                    _event(device, dev_eui, line, at=at)
+            await self._commit(data)
+        return affected
 
     def power(self, eui: str) -> int:
         """Downlink power asked of a gateway, in dBm: the value set in the panel, else the configured one."""
@@ -977,8 +1330,8 @@ class JoinManager:
             return None
         if adr.get("refused"):
             state = "refused"
-        elif "pending" in adr:
-            state = "requested"
+        elif adr.get("pending", {}).get("what", "rate") == "rate" and "pending" in adr:
+            state = "requested"                                   # a request that only changes power is not one
         elif "dr" in adr and adr.get("lowered_dr") == adr["dr"]:
             state = "lowered"
         elif "dr" in adr:
@@ -988,6 +1341,57 @@ class JoinManager:
         history = adr.get("snr", [])
         return {"state": state, "dr": adr.get("pending", adr).get("dr"), "samples": len(history),
                 "needed": adr.get("needed", _ADR_MIN_SAMPLES), "best_snr": max(history) if history else None}
+
+    @staticmethod
+    def _power_view(device: dict) -> dict:
+        """The device's transmit power settings and what has come of them, for the device drawer."""
+        settings = power_settings(device.get("tx_power"))
+        adr = device["active"].get("adr", {})
+        pending = adr.get("pending", {})
+        index = adr.get("power", 0)
+        if adr.get("power_refused"):
+            state = "refused"
+        elif pending.get("what") == "power":
+            state = "requested"
+        elif settings["mode"] == "off" and not index:
+            state = "off"
+        elif settings["mode"] == "auto" and "snr" not in adr:
+            state = "waiting"                                     # no uplink with adaptive data rate on yet
+        else:
+            state = "set"
+        readings = adr.get("snr2" if settings["second"] else "snr", [])
+        return {**settings, "lowest_dbm": 30 - 2 * settings["lowest"], "level_dbm": 30 - 2 * settings["level"],
+                "state": state, "index": index, "dbm": 30 - 2 * index,
+                "requested_dbm": 30 - 2 * pending["power"] if pending.get("what") == "power" else None,
+                "samples": len(readings), "needed": _ADR_MIN_SAMPLES,
+                "worst_snr": min((r for r in readings if r is not None), default=None),
+                "history": device.get("tx_history", [])[::-1]}
+
+    async def async_set_tx_power(self, dev_eui: str, mode: str, reserve: int, second: bool, lowest_dbm: int,
+                                 level_dbm: int) -> None:
+        """Save how RadioHA manages a device's transmit power. Limits are in dBm: 30 less 2 dB a step, down to 2."""
+        if mode not in ("off", "auto", "fixed") or not 3 <= reserve <= 25:
+            raise ValueError("Choose a mode and a reserve from 3 to 25 dB.")
+        if any(dbm % 2 or not 2 <= dbm <= 30 for dbm in (lowest_dbm, level_dbm)):
+            raise ValueError("Power limits are even numbers from 2 to 30 dBm.")
+        async with self._lock:
+            data = deepcopy(self._data)
+            device = data.get("devices", {}).get(dev_eui)
+            if device is None or "active" not in device:
+                raise ValueError("This device has no active LoRaWAN session.")
+            device["tx_power"] = {"mode": mode, "reserve": reserve, "second": bool(second),
+                                  "lowest": (30 - lowest_dbm) // 2, "level": (30 - level_dbm) // 2}
+            saved = device["tx_power"]
+            _power_note(device, time.time(), "Settings saved: " + (
+                "full power, not managed" if mode == "off" else f"fixed limit of {level_dbm} dBm" if mode == "fixed" else
+                f"automatic, {reserve} dB reserve at the {'second-' if saved['second'] else ''}strongest gateway,"
+                f" never under {lowest_dbm} dBm"))
+            adr = device["active"].get("adr", {})
+            adr.pop("power_refused", None)                        # new settings are worth asking the device again
+            if adr.get("pending", {}).get("what") == "power":
+                del adr["pending"]
+            await self._commit(data)
+        self._changed()
 
     async def async_configure(self, dev_eui: str, profile_key: str | None, interval_minutes: int | None) -> None:
         async with self._lock:
@@ -1006,10 +1410,11 @@ class JoinManager:
                     device.pop("formatter_battery", None)
                     device.pop("formatter_error", None)
                     device.pop("profile_readings", None)
+                    device.pop("plugin", None)
                 if (sample := device.get("sample")) is not None:
                     profile = PROFILES.get(profile_key)
                     if profile and profile.reports_partial and "profile_readings" not in device:
-                        device["profile_readings"] = profile.decode(sample["port"], bytes.fromhex(sample["payload"]))
+                        device["profile_readings"] = _plain(profile.decode(sample["port"], bytes.fromhex(sample["payload"])))
                     await self._decode_formatter(device, sample["port"], bytes.fromhex(sample["payload"]))
             else:
                 profile = PROFILES.get(device.get("profile"))
@@ -1457,9 +1862,14 @@ class JoinManager:
                 profile_key = device.get("profile")
                 profile = PROFILES.get(profile_key)
                 native_readings = profile.decode(*report) if profile and report and (not repeat or on_decode is not None) else {}
+                told, seen = native_readings.pop("_settings", None), native_readings.pop("_scan", None)
                 if not repeat and report is not None:
                     port, body = report
                     readings = native_readings
+                    if told:
+                        self._settings_told(device, profile, told, at)
+                    if seen is not None or "latitude" in readings:
+                        self._located(data, device, dev_eui, seen, at)
                     if (profile_key == "qingping_cgp22lh" and readings and body[3] == 0
                             and readings["device_time"] < self._readings(device).get("device_time", 0)):
                         readings = {}
@@ -1483,6 +1893,7 @@ class JoinManager:
                     if (not repeat and payload[5] & 0x20 and formatter_request.get("sent_to") == address
                             and formatter_request["status"] == "sent"):
                         formatter_request.update(status="acknowledged", synced_at=observation["at"])
+                        _command_note(device, profile, formatter_request, at)
                     elif (not repeat and formatter_request["status"] == "sent" and formatter_request.get("confirm")
                           and formatter_request.get("sent_to") == address):
                         # The uplink after a confirmed command carries no acknowledgement: the device missed it.
@@ -1492,6 +1903,7 @@ class JoinManager:
                         else:
                             formatter_request.update(status="failed",
                                                      error=f"The device did not acknowledge after {_COMMAND_TRIES} sends.")
+                            _command_note(device, profile, formatter_request, at)
                 formatter_request = self._promote(device)
                 if formatter_request and formatter_request["status"] == "queued":
                     fport = formatter_request["fport"]
@@ -1514,6 +1926,9 @@ class JoinManager:
                     where = device.get("previous", {}) if told[19] else session
                     lines = trouble_texts(told, at=at, recent=where.get("recent", []), gateway=self._key(eui),
                                           started=self._started, gateway_info=self.gateway_info)
+                    if (before := power_given_up(told, session.get("adr", {}))) is not None:
+                        _power_note(device, at, "The device went back to full power by itself after missing answers",
+                                    30, 30 - 2 * before, warn=True)
                     if told[2]:
                         # The node says why it restarted: that replaces RadioHA's own guess from the counter.
                         device["events"] = [event for event in device.get("events", [])
@@ -1539,7 +1954,9 @@ class JoinManager:
                     if observation["at"] - session.get("status_asked", 0) >= _STATUS_INTERVAL_S and len(options) < 15:
                         options += b"\x06"
                         session["status_asked"] = observation["at"]
-                    rate_change = _adr_request(reception, session, self._network_bands())
+                    heard_snr = sorted((copy.snr for _, copy, _ in copies if copy.snr is not None), reverse=True)
+                    rate_change = _adr_request(reception, session, self._network_bands(), device.get("tx_power"),
+                                               heard_snr[1] if len(heard_snr) > 1 else None)
                     room = lorawan_codec.MAX_DOWNLINK - (len(application[1]) if application else 0)
                     if rate_change and len(options) + len(rate_change) <= min(15, room):
                         options += rate_change
@@ -1563,6 +1980,21 @@ class JoinManager:
                         best = max(now_adr.get("snr") or [0])
                         _event(device, dev_eui, f"Data rate raised to {_rate_name(now_adr['dr'])}"
                                f"{' from ' + _rate_name(was['dr']) if 'dr' in was else ''}: best signal-to-noise {best} dB", at=at)
+                    index, before = now_adr.get("power", 0), was.get("power", 0)
+                    if index != before and now_adr.get("lowered", 0) == was.get("lowered", 0):
+                        why = now_adr.get("power_why", "")
+                        text = (f"Transmit power {'lowered' if index > before else 'raised'} to "
+                                + (f"a limit of {30 - 2 * index} dBm" if index else "full power") + (f": {why}" if why else ""))
+                        _event(device, dev_eui, text, at=at)
+                        _power_note(device, at, text, 30 - 2 * index, 30 - 2 * before)
+                    elif index != before:
+                        _power_note(device, at, "The device went back to full power by itself after missing answers",
+                                    30, 30 - 2 * before, warn=True)
+                    if now_adr.get("power_refused") and not was.get("power_refused"):
+                        _event(device, dev_eui, "The device did not accept a transmit power change. RadioHA stops asking",
+                               warn=True, at=at)
+                        _power_note(device, at, "The device did not accept a transmit power change. RadioHA stops asking"
+                                    " until the settings are saved again", warn=True)
                     if now_adr.get("refused") and not was.get("refused"):
                         _event(device, dev_eui, "The device did not take up a faster data rate. RadioHA stops asking",
                                warn=True, at=at)

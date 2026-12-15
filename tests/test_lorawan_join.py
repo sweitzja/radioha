@@ -190,6 +190,8 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
             self.manager.observe(GATEWAY, replace(request(1), payload=body + _data_mic(nwk_key, body, counter, 0), data_rate=rate))
             await asyncio.gather(*self.manager._tasks)
 
+        self.saved["devices"][DEV_EUI]["tx_power"] = {"mode": "off"}   # this test is about the data rate alone
+        self.manager._data = self.saved
         sent = len(self.sent)
         for counter in range(9):
             await uplink(counter, 0x80, rate="SF9BW125")

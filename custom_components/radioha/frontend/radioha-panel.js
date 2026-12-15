@@ -22,6 +22,18 @@
   const marginQuality = (m) => m == null ? "" : m < 5 ? "poor" : m < 10 ? "fair" : "good";
   const marginWord = (m) => m == null ? "" : m < 5 ? "about to drop out" : m < 10 ? "little to spare" : "healthy";
   const snrText = (snr) => snr == null ? "" : `${Number(snr).toFixed(1).replace(/\.0$/, "")} dB`;
+  // Plain words for a LoRa data rate, always shown with the technical value. "Power" rather than "battery": not every
+  // device runs on one. The 125 kHz rates are the ones a US915 device reports on; 500 kHz ones are mostly gateway replies.
+  const RATE_WORDS = { 7: ["Fastest", "shortest range", "least power"], 8: ["Fast", "short range", "low power"],
+    9: ["Slow", "longer range", "more power"], 10: ["Slowest", "longest range", "most power"] };
+  const rateParts = (rate) => { const m = /^SF(\d+)BW(\d+)/.exec(rate || ""); return m ? { sf: Number(m[1]), bw: Number(m[2]) } : null; };
+  const rateWords = (rate) => { const r = rateParts(rate); if (!r) return null;
+    return r.bw === 125 ? RATE_WORDS[r.sf] || null : r.bw === 500 ? (r.sf === 8 ? ["Extra fast", "shortest range", "least power"] : [r.sf <= 9 ? "Fast" : "Slow", "wide channel"]) : null; };
+  const rateTech = (rate) => { const r = rateParts(rate); return r ? `SF${r.sf} · ${r.bw} kHz` : rate || ""; };
+  // "Fastest · shortest range · least power (SF7 · 125 kHz)"
+  const rateFull = (rate) => { const w = rateWords(rate); return w ? `${w.join(" · ")} (${rateTech(rate)})` : rateTech(rate); };
+  const US915_DR = ["SF10BW125", "SF9BW125", "SF8BW125", "SF7BW125", "SF8BW500"];
+  const drFull = (dr) => { const rate = US915_DR[dr], w = rateWords(rate); return rate ? `${w ? w[0].toLowerCase() + " rate, " : ""}${rateTech(rate)}, DR${dr}` : `DR${dr}`; };
   // What counts as a weak or a good signal depends on the radio: LoRa is read far below where FSK or Wi-Fi give up.
   const SIGNAL_SCALES = {
     lora: { label: "LoRa", lo: -135, hi: -40, fair: -115, good: -100 },
@@ -255,7 +267,8 @@
   .lw-detail h5{margin:0 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--mut);font-weight:500;display:flex;align-items:center;gap:10px}
   .lw-detail .chip{padding:2px 10px;text-transform:none;letter-spacing:0}
   .lw-raw{grid-column:1/-1} .lw-hex{word-break:break-all;white-space:normal;color:var(--primary-text-color)}
-  .lw-gw{margin-top:10px;width:auto;min-width:260px} .lw-gw td,.lw-gw th{padding:4px 10px 4px 0;border-bottom:1px solid var(--line);white-space:nowrap}
+  .lw-detail>*{min-width:0} .lw-gw{margin-top:10px;width:100%;max-width:520px} .lw-gw td,.lw-gw th{padding:4px 10px 4px 0;border-bottom:1px solid var(--line);white-space:nowrap}
+  .lw-gw td:first-child,.lw-gw th:first-child{white-space:normal;overflow-wrap:anywhere} .lw-gw td:last-child,.lw-gw th:last-child{padding-right:0}
   .lw-best{color:var(--ok);font-size:10px;font-weight:600;letter-spacing:.5px;text-transform:uppercase;margin-left:6px}
   .lw-flags{display:inline-flex;gap:6px;flex-wrap:wrap} .lw-flag{font-size:11px;border:1px solid var(--line);border-radius:999px;padding:1px 8px;color:var(--mut);opacity:.55}
   .lw-flag.on{opacity:1;color:var(--primary-text-color);border-color:var(--primary-text-color)} .lw-flag.on::before{content:"✓ "}
@@ -274,11 +287,20 @@
   .edit-name:hover,.edit-name:focus-visible{color:var(--acc);background:var(--primary-background-color)}
   .device-name-form{padding-right:30px}.device-form-actions{display:flex;align-items:center;gap:8px;margin-top:8px}
   .drawer [data-save-change][hidden]{display:none}
+  form[data-mode="off"] [data-tx],form[data-mode="auto"] [data-tx="fixed"],form[data-mode="fixed"] [data-tx="auto"]{display:none}
   .device-form-actions .btn{margin:0}.drawer button:disabled{opacity:.5;cursor:default}
   .drawer .x{position:absolute;top:12px;right:12px;background:none;border:0;color:var(--mut);font-size:22px;cursor:pointer}
   .drawer label{display:block;font-size:12px;color:var(--mut);margin:8px 0 3px}
   .drawer input,.drawer select{width:100%;background:var(--primary-background-color);border:1px solid var(--line);border-radius:6px;color:inherit;padding:7px 10px;font:inherit}
   .interval-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+  .room-now{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;margin:4px 0 8px}.room-now b{font-size:22px;font-weight:600}
+  .loc table{width:100%;border-collapse:collapse;font-size:13px}.loc td{padding:6px 6px 6px 0;border-top:1px solid var(--line);vertical-align:middle}
+  .loc td.sig{width:28%;min-width:80px}.loc td.num{white-space:nowrap;color:var(--mut)}.loc .chip{padding:3px 10px;white-space:nowrap}
+  .loc-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.loc-head h3{margin:0}
+  .pset{display:grid;grid-template-columns:minmax(120px,38%) minmax(0,1fr);gap:4px 12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+  .pset[hidden]{display:none}.pset>label{font-size:13px}.pset .ctl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.pset .ctl select,.pset .ctl input{flex:1;min-width:90px}
+  .pset .ctl input[type=number]{flex:0 0 96px}.pset .note{grid-column:2;margin-top:0}
+  .pst{font-size:12px;padding:2px 8px;border-radius:5px;background:var(--line);white-space:nowrap}.pst.ok{color:var(--ok)}.pst.wait{color:var(--warn)}.pst.bad{color:var(--bad)}
   .interval-controls input[type=number]{width:7rem}.interval-controls .btn{margin:0}
   .interval-controls label input,.interval-controls label select{display:block;margin-top:3px}
   .interval-controls input[type=text],.interval-controls select{width:12rem;max-width:100%}
@@ -363,6 +385,9 @@
   .live-list .dim{color:var(--mut)}
   .top .btn{margin:0;white-space:nowrap}
   dialog{width:min(530px,calc(100vw - 28px));max-height:calc(100vh - 28px);border:1px solid var(--line);border-radius:12px;padding:20px;background:var(--card);color:inherit;font:inherit}
+  .cov{overflow-x:auto}.cov h3{margin:0;padding:14px 16px 4px;font-size:15px}.cov .note{margin:0;padding:0 16px 10px}.cov .gw-top{padding:0 16px 10px;gap:6px}
+  .cov th{cursor:default}.cov td small{display:block;color:var(--mut);font-size:11px}.cov td.best b{color:var(--ok)}.cov td.best{box-shadow:inset 0 0 0 1.5px var(--ok);border-radius:8px}.cov td.old{opacity:.55}.cov td.none{color:var(--mut)}
+  .cov .rg{max-width:150px;margin:7px 0 5px}.cov small.low{color:var(--warn)}.cov small.poor{color:var(--bad)}.cov .mut{color:var(--mut);font-size:12px}.cov tfoot td{border-bottom:0;color:var(--mut);font-size:12px}
   .gw-wide{grid-column:1/-1}.gw-top{display:flex;flex-wrap:wrap;align-items:center;gap:12px}.gw-top .btn{margin:0}.gw-top .note{margin:0}
   .gw.pend{border-color:var(--warn)}.gw.pend .btn{margin:0}.tabs .cnt.pend{background:var(--warn);color:#1b1b1b;font-weight:600;white-space:nowrap}
   .gw-ignored{color:var(--mut);font-size:13px}.gw-ignored summary{cursor:pointer}
@@ -460,6 +485,7 @@
         this._packets = snap.packets.slice().reverse();
         this._joins = snap.lorawan_joins || [];
         this._setPending(snap.pending_gateways);
+        this._pluginProblems = snap.plugin_problems || [];
         this._powerOptions = snap.power_options || {};
         this._error = null;
         this._unsub = this._hass.connection.subscribeMessage((m) => this._update(m), { type: "radioha/subscribe" });
@@ -606,6 +632,8 @@
       });
       $("drawer").addEventListener("toggle", (e) => {
         if (e.target.matches?.("[data-lw-history]")) { this._lwHistoryOpen = e.target.open ? this._sel : null; return; }
+        if (e.target.matches?.("[data-lw-tx-history]")) { this._lwTxOpen = e.target.open ? this._sel : null; return; }
+        if (e.target.matches?.("[data-lw-fold]")) { (this._lwFolds ||= {})[e.target.dataset.lwFold] = e.target.open ? this._sel : null; return; }
         if (!e.target.matches?.("[data-lw-frames]")) return;
         this._lwFrames = { ...(this._lwFrames?.key === this._sel ? this._lwFrames : {}), key: this._sel, open: e.target.open };
         if (e.target.open) this._loadFrames(this._sel);
@@ -613,6 +641,10 @@
       $("drawer").addEventListener("click", (e) => {
         const b = e.target.closest("button[data-lw-action]");
         if (b) this._framesAction(b.dataset.lwAction, b.dataset.value, b);
+        const act = e.target.closest("button[data-plugin-action]");
+        if (act) this._pluginCall(act, { type: "radioha/lorawan/device/action", name: act.dataset.pluginAction });
+        const place = e.target.closest("button[data-place]");
+        if (place) this._namePlace(place);
       });
       $("drawer").addEventListener("change", (e) => {
         if (e.target.matches("[data-lw-class-c]")) this._framesAction("class", e.target.checked, e.target);
@@ -653,6 +685,7 @@
       });
       gwBox.addEventListener("click", (e) => {
         if (e.target.closest("button[data-gw-add]")) { this._gwWizOpen(); return; }
+        const cov = e.target.closest("button[data-cov]"); if (cov) { this._covSystem = cov.dataset.cov; this._gwForce = true; this._render(); return; }
         const pendingGw = e.target.closest("button[data-gw-pending]");
         if (pendingGw) { this._gwPendingAction(pendingGw.dataset.gwPending, pendingGw.closest("[data-eui]").dataset.eui); return; }
         const editGw = e.target.closest("button[data-gw-edit]");
@@ -2155,10 +2188,26 @@
         sent: "Sent to radio", acknowledged: "Acknowledged by the device", failed: "Not acknowledged" };
       const commandStatus = pending && !app.configuration?.request ?
         `<div class="note" role="status">FPort ${esc(pending.fport)} · ${esc(commandLabels[pending.status])}${pending.max_tries > 1 && pending.status === "sent" ? ` (send ${esc(pending.tries || 1)} of ${esc(pending.max_tries)}, waiting for the device)` : ""}${pending.error ? ` · ${esc(pending.error)}` : ""}</div>` : "";
-      const rate = app.data_rate, rateText = !rate ? "" : rate.state === "raised" ? `Raised to DR${rate.dr} automatically`
-        : rate.state === "requested" ? `Asked the device to move to DR${rate.dr}` : rate.state === "refused" ? "The device declined a faster data rate"
-        : rate.state === "lowered" ? `The device slowed to DR${rate.dr} by itself after missing answers · measuring again (${rate.samples} of ${rate.needed} reports)`
+      const rate = app.data_rate, rateText = !rate ? "" : rate.state === "raised" ? `Raised automatically (${drFull(rate.dr)})`
+        : rate.state === "requested" ? `Asked the device to move up (${drFull(rate.dr)})` : rate.state === "refused" ? "The device declined a faster data rate"
+        : rate.state === "lowered" ? `The device slowed down by itself after missing answers (${drFull(rate.dr)}) · measuring again (${rate.samples} of ${rate.needed} reports)`
         : `Measuring signal (${rate.samples} of ${rate.needed} reports)`;
+      const tx = app.tx_power, limit = (dbm) => dbm >= 30 ? "full power" : `a limit of ${dbm} dBm`;
+      const txText = !tx ? "" : tx.state === "refused" ? "The device declined a transmit power change. Save the settings to ask again"
+        : tx.state === "requested" ? `Asked the device for ${limit(tx.requested_dbm)}`
+        : tx.state === "off" ? "Full power, not managed"
+        : tx.state === "waiting" ? "Waiting for a report with adaptive data rate switched on"
+        : tx.mode === "auto" ? `Automatic, now at ${limit(tx.dbm)} · ${Math.min(tx.samples, tx.needed)} of ${tx.needed} reports since the last change${tx.worst_snr != null ? ` · weakest ${tx.worst_snr} dB` : ""}`
+        : `At ${limit(tx.dbm)}`;
+      const dbmOptions = (from, chosen) => { let html = ""; for (let dbm = from; dbm >= 2; dbm -= 2) html += `<option value="${dbm}"${dbm === chosen ? " selected" : ""}>${dbm >= 30 ? "Full power" : dbm + " dBm"}</option>`; return html; };
+      const txForm = tx && editable ? `<form data-lorawan-setting="tx_power" data-mode="${esc(tx.mode)}"><label for="lw-tx-mode">Transmit power</label>
+        <select id="lw-tx-mode" name="mode" data-saved-value="${esc(tx.mode)}">${[["off", "Full power (not managed)"], ["auto", "Automatic: as low as the signal allows"], ["fixed", "Fixed limit"]].map(([value, label]) => `<option value="${value}"${value === tx.mode ? " selected" : ""}>${label}</option>`).join("")}</select>
+        <div class="profile-references" data-tx="auto"><label>Reserve to keep (dB)<input name="reserve" type="number" min="3" max="25" step="1" value="${esc(tx.reserve)}" data-saved-value="${esc(tx.reserve)}" required></label>
+          <label>Measure at<select name="second" data-saved-value="${tx.second ? 1 : 0}"><option value="0"${tx.second ? "" : " selected"}>Strongest gateway</option><option value="1"${tx.second ? " selected" : ""}>Second-strongest gateway</option></select></label>
+          <label>Lowest limit allowed<select name="lowest_dbm" data-saved-value="${esc(tx.lowest_dbm)}">${dbmOptions(20, tx.lowest_dbm)}</select></label></div>
+        <div class="profile-references" data-tx="fixed"><label>Power limit<select name="level_dbm" data-saved-value="${esc(tx.level_dbm)}">${dbmOptions(30, tx.level_dbm)}</select></label></div>
+        <div class="note" data-tx="managed">The limit caps the radio's output. A limit above what the radio can reach changes nothing; most sensors top out near 20 dBm. RadioHA sends a change in its answer to a report, and only once the device is at its fastest data rate.</div>
+        <button type="submit" class="btn" data-save-change hidden>Save transmit power</button><div class="note" role="status"></div></form>` : "";
       const ds = app.device_status, dsText = !ds ? "" : `${ds.power === "external" ? "External power" : ds.power === "battery" ? `Battery ${ds.battery_percent}%` : "Battery level not reported"} · link margin ${ds.margin_db} dB`;
       const when = (at) => new Date(at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
       const events = app.events || [];
@@ -2166,14 +2215,93 @@
         ${events.length ? `<div class="note">Latest first. Joins, data-rate changes, messages that were not heard and firmware updates, as RadioHA saw them. The last 100 are kept.</div>
         <div class="scroll"><table><tr><th>Time</th><th>What happened</th></tr>${events.map((e) => `<tr><td style="white-space:nowrap">${esc(when(e.at))}</td><td${e.warn ? ' class="bad"' : ""} style="white-space:normal;overflow-wrap:anywhere">${esc(e.text)}</td></tr>`).join("")}</table></div>`
         : `<div class="note">Nothing yet. Joins, data-rate changes, messages that were not heard and firmware updates appear here.</div>`}</details>`;
-      return `<h3>LoRaWAN configuration</h3>${dsText ? `<div class="note" title="Reported by the device's radio, asked once a day">Device status: ${esc(dsText)}</div>` : ""}${rateText ? `<div class="note" title="Best signal-to-noise ratio ${esc(rate.best_snr)} dB">Data rate: ${esc(rateText)}</div>` : ""}${input}${this._deploymentNotes(app.deployment_notes)}${interval}${reportedInterval}
-        ${app.interval ? '<div data-interval-status role="status"></div>' : ""}
+      const txEvents = tx?.history || [];
+      const txHistory = !tx ? "" : `<details class="lwf" data-lw-tx-history${this._lwTxOpen === d.key ? " open" : ""}><summary>Transmit power history${txEvents.length ? ` (${txEvents.length})` : ""}</summary>
+        ${txEvents.length ? `<div class="note">Latest first. Every power change with the reading that caused it, and every time the settings were saved. Compare the times with History above to tie a problem to a change. The last 100 are kept.</div>
+        <div class="scroll"><table><tr><th>Time</th><th>Limit</th><th>What happened</th></tr>${txEvents.map((e) => `<tr><td style="white-space:nowrap">${esc(when(e.at))}</td><td style="white-space:nowrap">${e.dbm == null ? "" : `${e.was_dbm >= 30 ? "full" : e.was_dbm} → ${e.dbm >= 30 ? "full" : e.dbm + " dBm"}`}</td><td${e.warn ? ' class="bad"' : ""} style="white-space:normal;overflow-wrap:anywhere">${esc(e.text)}</td></tr>`).join("")}</table></div>`
+        : `<div class="note">No change yet. Each power change appears here with the reading that caused it.</div>`}</details>`;
+      return `${this._locationHtml(d, editable)}${this._pluginHtml(d, editable)}<h3>LoRaWAN configuration</h3>${dsText ? `<div class="note" title="Reported by the device's radio, asked once a day">Device status: ${esc(dsText)}</div>` : ""}${rateText ? `<div class="note" title="Best signal-to-noise ratio ${esc(rate.best_snr)} dB">Data rate: ${esc(rateText)}</div>` : ""}${txText ? `<div class="note">Transmit power: ${esc(txText)}</div>` : ""}${input}${this._deploymentNotes(app.deployment_notes)}${(this._pluginProblems || []).map((line) => `<div class="note" role="status" style="color:var(--bad)">A device plugin in radioha_devices was skipped. ${esc(line)}</div>`).join("")}${interval}${reportedInterval}
+        ${app.interval ? '<div data-interval-status role="status"></div>' : ""}${txForm}${txHistory}
         ${decoded}${app.formatter_error ? `<div class="note" role="status">${esc(app.formatter_error)}</div>` : ""}${command}
         ${app.configuration ? '<div data-configuration-status role="status"></div>' : ""}${commandStatus}${soil}
         ${history}
         ${this._hass.user?.is_admin ? `<details class="lwf" data-lw-frames${this._lwFrames?.key === d.key && this._lwFrames.open ? " open" : ""}><summary>Frames and commands</summary><div data-lw-frames-body><div class="note">Loading…</div></div></details>` : ""}
         ${this._hass.user?.is_admin ? `<form class="edit" data-lorawan-setting="remove"><button type="submit" class="btn danger">Remove device</button>
           <div class="note">Deletes its key, session and Home Assistant entities. It must be approved again to rejoin.</div><div class="note" role="status"></div></form>` : ""}`;
+    }
+    _fold(name, key) { return `data-lw-fold="${name}"${this._lwFolds?.[name] === key ? " open" : ""}`; }
+    _stamp(at) { return new Date(at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }); }
+    // Where a tracker is: the place of the strongest beacon or access point it heard that the user has named.
+    _locationHtml(d, editable) {
+      const loc = d.lorawan_app?.location;
+      if (!loc) return "";
+      const scale = { label: "a nearby transmitter", lo: -100, hi: -30, fair: -85, good: -70 };
+      const room = loc.room, seen = loc.scan?.seen || [];
+      const button = (mac, name) => editable ? `<button type="button" class="chip" data-place="${esc(mac)}" data-place-name="${esc(name || "")}">${name ? "Rename" : "Name this place"}</button>` : "";
+      const rows = seen.map((e) => `<tr><td>${e.name ? esc(e.name) : `<span class="mono" title="Not named yet">${esc(e.mac)}</span>`}<div class="note" style="margin:0">${e.kind === "wifi" ? "Wi-Fi access point" : "Bluetooth beacon"}${e.name ? ` · <span class="mono">${esc(e.mac)}</span>` : ""}</div></td>
+        <td class="sig">${gaugeHtml(e.rssi, scale)}</td><td class="num">${esc(e.rssi)} dBm${e.offset ? ` (${e.offset > 0 ? "+" : ""}${esc(e.offset)})` : ""}</td><td>${button(e.mac, e.name)}</td></tr>`).join("");
+      const heard = new Set(seen.map((e) => e.mac)), others = loc.places.filter((place) => !heard.has(place.mac));
+      const head = room ? `<div class="room-now"><b>${esc(room.name)}</b><span class="note" style="margin:0">since ${esc(this._stamp(room.since))}${room.pending ? ` · ${esc(room.pending)} was stronger in the last report` : ""}</span></div>`
+        : `<div class="note">No room yet. Name one of the transmitters below after the place it sits in, and this tracker gets a Room.</div>`;
+      const moves = loc.history;
+      return `<section class="loc"><h3>Location</h3>${head}
+        ${loc.scan ? `<div class="note">Last scan, ${esc(this._stamp(loc.scan.at))}. The room is the named place with the strongest signal; a new room must win by 6 dB, or twice in a row.</div><table>${rows || '<tr><td class="note">The scan heard nothing.</td></tr>'}</table>` : ""}
+        ${others.length ? `<details class="lwf" ${this._fold("places", d.key)}><summary>Other named places (${others.length})</summary><table>${others.map((place) => `<tr><td>${esc(place.name)}</td><td class="mono">${esc(place.mac)}</td><td>${button(place.mac, place.name)}</td></tr>`).join("")}</table></details>` : ""}
+        ${moves.length ? `<details class="lwf" ${this._fold("rooms", d.key)}><summary>Room history (${moves.length})</summary><div class="note">Latest first, with the reason for each move. The last 100 are kept.</div>
+          <div class="scroll"><table><tr><th>Time</th><th>Move</th><th>Why</th></tr>${moves.map((m) => `<tr><td style="white-space:nowrap">${esc(this._stamp(m.at))}</td><td>${m.from ? `${esc(m.from)} → ` : ""}${esc(m.to)}</td><td style="white-space:normal">${esc(m.why)}</td></tr>`).join("")}</table></div></details>` : ""}</section>`;
+    }
+    // The device's own settings and buttons, drawn from what its profile declares. Nothing here is written per model.
+    _pluginHtml(d, editable) {
+      const p = d.lorawan_app?.plugin;
+      if (!p) return "";
+      const text = (f, v) => v == null ? "" : f.type === "select" ? (f.options.find((o) => o.value === v)?.label ?? String(v)) : f.type === "boolean" ? (v ? "On" : "Off") : `${v}${f.unit ? ` ${f.unit}` : ""}`;
+      const states = { queued: ["wait", "Waiting for the device's next report"], sent: ["wait", "Sent, waiting for the device to acknowledge"],
+        acknowledged: ["wait", "Acknowledged, waiting for the device to report it"], failed: ["bad", "Not acknowledged. Save again to retry"],
+        differs: ["bad", "The device still reports a different value"] };
+      const current = (name) => p.wanted[name]?.value ?? p.reported[name];
+      const rows = p.fields.map((f) => {
+        const want = p.wanted[f.name], known = f.name in p.reported, value = current(f.name);
+        const attrs = `name="${esc(f.name)}" data-value-type="${esc(f.type)}"${editable && p.editable ? "" : " disabled"}`;
+        const options = f.type === "select" ? f.options : f.type === "boolean" ? [{ value: true, label: "On" }, { value: false, label: "Off" }] : null;
+        const saved = value == null ? "" : options ? JSON.stringify(value) : String(value);
+        const control = options ? `<select ${attrs} data-saved-value="${esc(saved)}">${value == null ? '<option value="">Not known yet</option>' : ""}${options.map((o) => `<option value="${esc(JSON.stringify(o.value))}"${o.value === value ? " selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`
+          : `<input ${attrs} type="number" step="${f.type === "integer" ? 1 : "any"}"${f.min != null ? ` min="${esc(f.min)}"` : ""}${f.max != null ? ` max="${esc(f.max)}"` : ""} value="${esc(saved)}" data-saved-value="${esc(saved)}">${f.unit ? `<span class="note" style="margin:0">${esc(f.unit)}</span>` : ""}`;
+        const [tone, label] = want ? states[want.state] || states.queued : known ? ["ok", "Confirmed"] : ["", "Not reported yet"];
+        const tries = want?.state === "sent" && want.tries > 1 ? ` (send ${want.tries} of ${p.max_tries})` : "";
+        const shown = !f.show_if || Object.entries(f.show_if).every(([name, v]) => current(name) === v);
+        return `<div class="pset"${f.show_if ? ` data-show-if="${esc(JSON.stringify(f.show_if))}"` : ""}${shown ? "" : " hidden"}><label>${esc(f.label)}</label>
+          <div class="ctl">${control}<span class="pst ${tone}">${esc(label + tries)}</span></div>
+          ${want && known ? `<div class="note">The device reports: ${esc(text(f, p.reported[f.name]))}</div>` : ""}${f.help ? `<div class="note">${esc(f.help)}</div>` : ""}</div>`;
+      }).join("");
+      const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`, span = (s) => s < 5400 ? count(Math.round(s / 60), "minute") : s < 172800 ? count(Math.round(s / 3600), "hour") : count(Math.round(s / 86400), "day");
+      const wait = `A change is sent in answer to the device's next report${p.wait_s ? `, which can be up to ${span(p.wait_s)} away` : ""}. It shows as confirmed once the device reports the new value itself.`;
+      const actions = editable ? p.actions.map((a) => `<button type="button" class="chip" data-plugin-action="${esc(a.name)}" title="${esc(a.help)}"${a.pending ? " disabled" : ""}>${esc(a.label)}${a.pending ? " · waiting for the device" : ""}</button>`).join("") : "";
+      const log = p.history;
+      return `<section class="loc"><div class="loc-head"><h3>Device settings</h3><div class="interval-controls">${actions}</div></div><div class="note" role="status" data-plugin-status></div>
+        ${p.fields.length ? `<form data-lorawan-setting="plugin">${rows}<div class="note">${esc(wait)}${p.reported_at ? ` Last reported ${esc(this._stamp(p.reported_at))}.` : " The device has not reported its settings yet: use Read settings."}</div>
+          <button type="submit" class="btn" data-save-change hidden>Save changes</button><div class="note" role="status"></div></form>` : ""}
+        <details class="lwf" ${this._fold("plugin", d.key)}><summary>Settings history${log.length ? ` (${log.length})` : ""}</summary>
+        ${log.length ? `<div class="note">Latest first. Every change asked for, when the device acknowledged it and when it reported the new value. The last 100 are kept.</div>
+          <div class="scroll"><table><tr><th>Time</th><th>What happened</th></tr>${log.map((e) => `<tr><td style="white-space:nowrap">${esc(this._stamp(e.at))}</td><td${e.warn ? ' class="bad"' : ""} style="white-space:normal;overflow-wrap:anywhere">${esc(e.text)}</td></tr>`).join("")}</table></div>`
+        : `<div class="note">Nothing yet. Each change appears here with what came of it.</div>`}</details></section>`;
+    }
+    async _pluginCall(button, message) {
+      const key = this._sel, status = button.closest("section")?.querySelector("[data-plugin-status]");
+      button.disabled = true;
+      try {
+        const device = await this._hass.callWS({ key, ...message });
+        this._devices.set(device.key, device);
+        if (this._sel === key) { this._loRaWANSettingsHtml = null; this._render(); }
+      } catch (err) {
+        button.disabled = false;
+        if (status) status.textContent = err.message || "Could not reach the device.";
+      }
+    }
+    _namePlace(button) {
+      const was = button.dataset.placeName;
+      const name = window.prompt(was ? "Rename this place. Leave it empty to forget this transmitter." : "Which place is this transmitter in? For example: Garage", was);
+      if (name == null || name.trim() === was || (!was && !name.trim())) return;
+      this._pluginCall(button, { type: "radioha/lorawan/place", mac: button.dataset.place, name: name.trim() });
     }
     _configurationForm(app, editable) {
       if (!editable) return "";
@@ -2270,6 +2398,38 @@
         <span>First seen</span><span>${ago(p.first_seen, now)}</span><span>Last seen</span><span>${ago(p.last_seen, now)}</span><span>Messages</span><span>${Number(p.packets).toLocaleString()}</span></div>
         <div class="note">Nothing this gateway hears is used until you add it.</div>
         ${admin ? `<div class="wt-actions"><button class="btn" data-gw-pending="add">Add this gateway</button><button class="chip" data-gw-pending="ignore">Ignore</button></div>` : ""}</div>`).join("");
+    }
+    // Which gateway hears which device, how strongly, and how many of the device's packets each gateway caught.
+    _coverageHtml(gws, devs, now) {
+      const heard = devs.filter((d) => Object.values(d.signal || {}).some((s) => s.rssi != null));
+      if (gws.length < 2 || !heard.length) return "";
+      const systems = [...new Set(heard.map((d) => d.system || "Other"))].sort();
+      if (!systems.includes(this._covSystem)) this._covSystem = systems.includes("LoRaWAN") ? "LoRaWAN" : systems[0];
+      const rows = heard.filter((d) => (d.system || "Other") === this._covSystem).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      const cols = gws.filter((g) => rows.some((d) => d.signal?.[g.key]?.rssi != null));
+      const best = {}, hears = {};
+      const body = rows.map((d) => {
+        const stale = Math.max(3 * (Number(d.state?.report_interval_s) || 0), 3600);
+        let top = null;
+        cols.forEach((g) => { const s = d.signal?.[g.key]; if (s?.avg != null && now - s.last <= stale && (top == null || s.avg > d.signal[top].avg)) top = g.key; });
+        if (top) best[top] = (best[top] || 0) + 1;
+        return `<tr><td><span>${esc(d.name)}</span></td>${cols.map((g) => {
+          const s = d.signal?.[g.key];
+          if (!s || s.rssi == null) return `<td class="none">Not heard</td>`;
+          const old = now - s.last > stale; if (!old) hears[g.key] = (hears[g.key] || 0) + 1;
+          const of = s.base_packets == null ? 0 : d.packets - s.base_packets, got = Math.min(s.count - (s.base_count || 0), of);
+          const pct = of > 0 ? Math.round(100 * got / of) : null;
+          const rate = pct == null ? "" : `<small class="${of < 5 ? "" : pct < 75 ? "poor" : pct < 95 ? "low" : ""}">${of < 5 ? `Caught ${got} of ${of}` : `Caught ${pct}% (${got.toLocaleString()} of ${of.toLocaleString()})`}</small>`;
+          // Link speed: LoRa bit rate is SF x BW / 2^SF, less the 4/5 coding overhead.
+          const lr = /^SF(\d+)BW(\d+)/.exec(s.data_rate || ""), bps = lr ? lr[1] * lr[2] * 1000 / 2 ** lr[1] * 0.8 : 0;
+          const link = lr ? `<small title="Spreading factor ${lr[1]}, ${lr[2]} kHz bandwidth, about ${Math.round(bps).toLocaleString()} bits per second">${rateWords(s.data_rate) ? esc(rateWords(s.data_rate).join(" · ")) + "<br>" : ""}SF${lr[1]} · ${lr[2]} kHz · ${bps >= 1000 ? (bps / 1000).toFixed(1) + " kbps" : Math.round(bps) + " bps"}</small>` : s.data_rate === "ESPNOW" ? `<small>ESP-NOW</small>` : "";
+          return `<td class="${g.key === top ? "best" : ""}${old ? " old" : ""}" title="Latest ${s.rssi} dBm${s.snr != null ? `, signal-to-noise ${s.snr} dB` : ""}${s.data_rate ? `, ${esc(s.data_rate)}` : ""}"><b>${Math.round(s.avg ?? s.rssi)} dBm</b>${s.snr != null ? ` <span class="mut">SNR ${s.snr}</span>` : ""}${gaugeHtml(Math.round(s.avg ?? s.rssi), signalScale(d, s))}${link}${rate}<small>${old ? "Last heard " : ""}${ago(s.last, now)}</small></td>`;
+        }).join("")}</tr>`;
+      }).join("");
+      const chips = systems.length > 1 ? `<div class="gw-top">${systems.map((s) => `<button class="chip${s === this._covSystem ? " on" : ""}" data-cov="${esc(s)}">${esc(s)}</button>`).join("")}</div>` : "";
+      return `<div class="panel gw-wide cov"><h3>Coverage</h3><div class="note">Average signal each gateway gets from each device, and the share of the device's packets it caught since counting began for that pair. The strongest gateway for each device is outlined in green.</div>${chips}
+        <table><thead><tr><th>Device</th>${cols.map((g) => `<th>${esc(g.name)}</th>`).join("")}</tr></thead><tbody>${body}</tbody>
+        <tfoot><tr><td>${rows.length} device${rows.length === 1 ? "" : "s"}</td>${cols.map((g) => `<td>Hears ${hears[g.key] || 0}, strongest for ${best[g.key] || 0}</td>`).join("")}</tr></tfoot></table></div>`;
     }
     _gwIgnoredHtml() {
       if (!this._ignoredGw.length || !this._hass?.user?.is_admin) return "";
@@ -2663,7 +2823,7 @@
         let detail = "";
         if (open) {
           const radio = [["Direction", p.dir === "up" ? "Uplink (device to network)" : "Downlink (network to device)"], ["Time", new Date(p.at * 1000).toLocaleString() + "." + String(Math.round(p.at * 1000) % 1000).padStart(3, "0")],
-            ["Channel", this._lwChannel(p) || "—"], ["Data rate", p.data_rate || "—"], ["Coding rate", p.data_rate === "ESPNOW" ? "—" : "4/5"], ["Size", `${p.size} bytes`], ["Airtime", this._lwAir(p.airtime_ms)],
+            ["Channel", this._lwChannel(p) || "—"], ["Data rate", p.data_rate === "ESPNOW" ? "ESP-NOW" : rateFull(p.data_rate) || "—"], ["Coding rate", p.data_rate === "ESPNOW" ? "—" : "4/5"], ["Size", `${p.size} bytes`], ["Airtime", this._lwAir(p.airtime_ms)],
             ...(p.dir === "down" ? [["Sent by", gwName(best.gateway)], ["Gateway's answer", p.result === "NONE" ? "Accepted" : (p.result || "—").replaceAll("_", " ").toLowerCase()], ...(p.power != null ? [["Power asked", `${p.power} dBm`]] : [])] : [])];
           const heard = p.dir === "up" ? `<table class="lw-gw"><thead><tr><th>Heard by</th><th class="num">RSSI</th><th class="num">SNR</th><th class="num">Margin</th></tr></thead><tbody>${p.gateways.map((x, i) => { const m = marginOf(x.rssi, x.snr, p.data_rate);
             return `<tr><td>${esc(gwName(x.gateway))}${i === 0 && p.gateways.length > 1 ? ` <span class="lw-best">best</span>` : ""}</td><td class="num">${x.rssi ?? "—"} dBm</td><td class="num">${x.snr != null ? x.snr + " dB" : "—"}</td><td class="num">${m != null ? `<span class="mg ${marginQuality(m)}" title="${esc(marginWord(m))}">${m} dB</span>` : "—"}</td></tr>`; }).join("")}</tbody></table>` : "";
@@ -2688,7 +2848,7 @@
           <td><span class="lw-dir ${p.dir}">${p.dir === "up" ? "↑" : "↓"}</span> ${esc(f.type)}</td>
           <td>${who.name ? `${esc(who.name)} <small class="mono">${esc(who.id)}</small>` : who.id ? `<span class="mono">${esc(who.id)}</span>` : `<span class="lw-mut">—</span>`}</td>
           <td class="num">${f.fcnt ?? ""}</td><td class="num">${f.fport ?? ""}</td><td>${esc(this._lwChannel(p))}</td>
-          <td><i class="lw-dot" style="background:var(--lw${g.slot})"></i>${esc(p.data_rate || "—")}</td><td>${signal}</td><td class="num">${p.size}</td><td class="num">${this._lwAir(p.airtime_ms)}</td><td>${esc(mac)}</td></tr>${detail}`;
+          <td title="${esc(rateFull(p.data_rate))}"><i class="lw-dot" style="background:var(--lw${g.slot})"></i>${rateWords(p.data_rate) ? `${esc(rateWords(p.data_rate)[0])} <span class="lw-mut">${esc(rateTech(p.data_rate))}</span>` : esc(p.data_rate === "ESPNOW" ? "ESP-NOW" : rateTech(p.data_rate) || "—")}</td><td>${signal}</td><td class="num">${p.size}</td><td class="num">${this._lwAir(p.airtime_ms)}</td><td>${esc(mac)}</td></tr>${detail}`;
       }).join("") : `<tr><td colspan="12" class="lw-empty">${d.packets.length ? "No packets match the filter." : "No LoRaWAN packets heard since Home Assistant started."}</td></tr>`;
     }
     _lwCsv() {
@@ -2833,6 +2993,17 @@
       switch (form.dataset.lorawanSetting) {
         case "profile": setting = { profile: fields.profile.value || null }; break;
         case "interval": setting = { interval_minutes: fields.minutes.valueAsNumber }; break;
+        case "tx_power":
+          type = "radioha/lorawan/device/tx_power";
+          setting = { mode: fields.mode.value, reserve: fields.reserve.valueAsNumber, second: fields.second.value === "1",
+            lowest_dbm: Number(fields.lowest_dbm.value), level_dbm: Number(fields.level_dbm.value) };
+          break;
+        case "plugin":
+          type = "radioha/lorawan/device/settings";
+          setting = { values: Object.fromEntries(Array.from(form.querySelectorAll("[data-value-type]"))
+            .filter((input) => input.value !== "" && input.value !== input.dataset.savedValue && !input.closest("[hidden]"))
+            .map((input) => [input.name, input.type === "number" ? input.valueAsNumber : JSON.parse(input.value)])) };
+          break;
         case "command":
           type = "radioha/lorawan/device/command";
           setting = { fport: fields.fport.valueAsNumber, command: fields.command.value };
@@ -3032,6 +3203,13 @@
       return "";
     }
     _gatewayCompatibility(d, g, frequency) {
+      if (d.protocol === "lorawan") {
+        // A LoRaWAN device is heard by LoRaWAN gateways; RadioHA's own nodes that report over ESP-NOW, by ESP-NOW radios.
+        const espnow = frequency > 2400 || d.link_margin?.data_rate === "ESPNOW";
+        if (espnow ? "espnow" in (g.radios || {}) : !!g.lorawan) return null;
+        return { label: "Incompatible radio", reason: espnow ? "This gateway has no ESP-NOW radio. This device reports over ESP-NOW."
+          : `This gateway is not a LoRaWAN gateway. This device uses LoRaWAN${frequency ? ` at ${radioMHz(frequency)}` : ""}.` };
+      }
       if (!ADD_TECH[d.protocol]) return null;
       const label = (p) => p === "makerfabs" ? "Makerfabs LoRa" : ADD_TECH[p]?.label || p;
       const c = this._gwConfig(g), supported = g.supported_protocols || c.options || [];
@@ -3278,6 +3456,11 @@
     }
     _updateSaveButton(form) {
       const button = form?.querySelector("[data-save-change]");
+      if (form?.dataset.lorawanSetting === "tx_power") form.dataset.mode = form.elements.mode.value;   // shows that mode's fields
+      if (form?.dataset.lorawanSetting === "plugin") for (const row of form.querySelectorAll("[data-show-if]")) {
+        // A setting that only matters for one choice of another shows only while that choice is made.
+        row.hidden = !Object.entries(JSON.parse(row.dataset.showIf)).every(([name, value]) => form.elements[name]?.value === JSON.stringify(value));
+      }
       if (button) button.hidden = !Array.from(form.querySelectorAll("[data-saved-value]"))
         .some((input) => (form.dataset.lorawanSetting === "configuration" ? input.value : input.value.trim()) !== input.dataset.savedValue);
     }
@@ -3494,7 +3677,7 @@
           ${link ? `<div class="wt-actions"><button class="chip" data-gw-joins>LoRaWAN joins${pending ? ` (${pending} pending)` : ""}</button></div>` : ""}
           ${g.lorawan ? `<div class="wt-actions"><button class="chip" data-gw-joins>LoRaWAN joins${pending ? ` (${pending} pending)` : ""}</button>${this._hass.user?.is_admin ? ` <button class="chip" data-gw-power title="Power this gateway is asked to transmit replies with">Change reply power</button>` : ""}${gwManage(g)}</div>` : ""}
           ${g.ha_device_id ? `<div style="margin-top:12px"><a href="/config/devices/device/${esc(g.ha_device_id)}">Open gateway device →</a></div>` : ""}</div>`;
-      }).join("") : `<div class="empty gw-wide">No gateway has reported a packet yet.</div>`) + this._gwIgnoredHtml(); }
+      }).join("") : `<div class="empty gw-wide">No gateway has reported a packet yet.</div>`) + this._coverageHtml(gws, devs, now) + this._gwIgnoredHtml(); }
 
       // airtime
       this._renderAirtime(now);

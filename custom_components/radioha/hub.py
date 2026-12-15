@@ -25,7 +25,8 @@ from homeassistant.helpers.event import async_call_later, async_track_state_chan
 from homeassistant.helpers.storage import Store
 
 from . import airtime, battery, caseta_groups, esphome_radio, gateway_registry, ha_lorawan, lorawan, lorawan_esphome, lorawan_ota, makerfabs, spectrum, wifi_scan
-from .lorawan_join import LINK_RATE, JoinManager
+from . import device_plugins
+from .lorawan_join import LINK_RATE, JoinManager, register_profiles
 from .lorawan_traffic import Traffic
 from . import protocols
 from .const import EVENT_WIFI_SCAN
@@ -121,6 +122,7 @@ class RadioHAHub:
         self._gateway_registry = gateway_registry.GatewayRegistry()
         self._dirty_pending = False
         self.lorawan_joins: JoinManager | None = None
+        self.plugin_problems: list[str] = []
         self.lorawan_traffic = Traffic()
         self._lorawan_esphome = lorawan_esphome.Assembler()
         self._lorawan_esphome_seen: dict[str, int] = {}
@@ -367,6 +369,15 @@ class RadioHAHub:
                 _LOGGER.debug("Could not log a LoRaWAN downlink", exc_info=True)
             return result
 
+        if device_plugins.problems is None:     # once for each start of Home Assistant: a profile is registered once
+            found, device_plugins.problems = await self.hass.async_add_executor_job(
+                device_plugins.load, Path(self.hass.config.path(device_plugins.FOLDER)))
+            try:
+                register_profiles(found)
+            except ValueError as err:
+                device_plugins.problems.append(str(err))
+                _LOGGER.warning("RadioHA device plugins were not loaded: %s", err)
+        self.plugin_problems = device_plugins.problems
         self.lorawan_joins = JoinManager(gateways, await store.async_load() or {}, save_join_state,
                                          transmit, self._lorawan_join_changed)
         self.lorawan_updates = lorawan_ota.Updates(self.lorawan_joins)
@@ -532,6 +543,40 @@ class RadioHAHub:
         dev_eui = key.partition(":")[2]
         await self.lorawan_joins.async_configure(dev_eui, profile, interval)
         self._sync_lorawan_readings(dev_eui)
+        return self.device_view(dev)
+
+    async def async_set_lorawan_tx_power(self, key: str, mode: str, reserve: int, second: bool, lowest_dbm: int,
+                                         level_dbm: int) -> dict:
+        dev = self.tracker.devices.get(key)
+        if dev is None or dev.get("protocol") != "lorawan" or self.lorawan_joins is None:
+            raise ValueError("Unknown LoRaWAN device.")
+        await self.lorawan_joins.async_set_tx_power(key.partition(":")[2], mode, reserve, second, lowest_dbm, level_dbm)
+        return self.device_view(dev)
+
+    def _lorawan_device(self, key: str) -> tuple[dict, str]:
+        dev = self.tracker.devices.get(key)
+        if dev is None or dev.get("protocol") != "lorawan" or self.lorawan_joins is None:
+            raise ValueError("Unknown LoRaWAN device.")
+        return dev, key.partition(":")[2]
+
+    async def async_set_lorawan_plugin_settings(self, key: str, values: dict) -> dict:
+        dev, dev_eui = self._lorawan_device(key)
+        await self.lorawan_joins.async_set_plugin_settings(dev_eui, values)
+        self._on_change("device", key)
+        return self.device_view(dev)
+
+    async def async_run_lorawan_action(self, key: str, name: str) -> dict:
+        dev, dev_eui = self._lorawan_device(key)
+        await self.lorawan_joins.async_run_action(dev_eui, name)
+        self._on_change("device", key)
+        return self.device_view(dev)
+
+    async def async_set_place(self, key: str, mac: str, name: str, offset: int) -> dict:
+        """Name the place of a beacon or access point. Every tracker that heard it gets its room worked out again."""
+        dev, _ = self._lorawan_device(key)
+        for dev_eui in await self.lorawan_joins.async_set_place(mac, name, offset):
+            if f"lorawan:{dev_eui}" in self.tracker.devices:
+                self._sync_lorawan_readings(dev_eui)
         return self.device_view(dev)
 
     def _sync_lorawan_readings(self, dev_eui: str) -> None:
@@ -1932,6 +1977,7 @@ class RadioHAHub:
                 "gateways": [self.gateway_view(g) for g in self.tracker.gateways.values()],
                 "packets": [packet_view(p) for p in list(self.tracker.packets)[-200:]],
                 "lorawan_joins": self.lorawan_joins.view() if self.lorawan_joins else [],
+                "plugin_problems": self.plugin_problems,
                 "pending_gateways": self.pending_gateways_view()}
 
     @callback

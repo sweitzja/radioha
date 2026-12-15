@@ -16,7 +16,7 @@ from .hub import ENTITY_KINDS, RadioHAHub
 
 def has_position(dev: dict) -> bool:
     state = dev["state"]
-    return dev["kind"] in ENTITY_KINDS and "latitude" in state and "longitude" in state
+    return dev["kind"] in ENTITY_KINDS and ("room" in state or "latitude" in state and "longitude" in state)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -51,6 +51,12 @@ class RadioHAPosition(RadioHAEntity, TrackerEntity):
     @property
     def longitude(self) -> float | None:
         return self.dev["state"].get("longitude")
+
+    @property
+    def location_name(self) -> str | None:
+        """Indoors the room is known from named beacons and access points, and says more than the last GPS fix."""
+        room = self.dev["state"].get("room")
+        return room if room and room != "Away" else None
 
     @property
     def extra_state_attributes(self) -> dict:

@@ -22,6 +22,7 @@ DESCRIPTIONS = {
     "motion": ("Motion", BinarySensorDeviceClass.MOTION, "motion"),
     "moisture": ("Water", BinarySensorDeviceClass.MOISTURE, "wet"),
     "sos": ("SOS", BinarySensorDeviceClass.SAFETY, "sos"),
+    "tamper": ("Tamper", BinarySensorDeviceClass.TAMPER, "tamper"),
 }
 
 
@@ -30,8 +31,8 @@ def _wanted(dev: dict) -> list[str]:
         return ["occupancy"]
     if dev.get("protocol") == "wirelesstag":
         return [suffix for suffix in ("motion", "moisture") if DESCRIPTIONS[suffix][2] in dev["state"]]
-    if dev.get("protocol") == "lorawan" and "sos" in dev["state"]:
-        return ["sos"]
+    if dev.get("protocol") == "lorawan" and ({"sos", "tamper"} & dev["state"].keys()):
+        return [suffix for suffix in ("sos", "tamper") if suffix in dev["state"]]
     if dev.get("esphome_sensors"):
         return [f"esphome_{key}" for key, descriptor in dev.get("esphome_sensors", {}).items()
                 if descriptor["kind"] == esphome_radio.BINARY]

@@ -19,7 +19,7 @@ from .hub import RadioHAHub, WIRELESSTAG_ROLES, WatchInUse
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.EVENT, Platform.DEVICE_TRACKER]
-PANEL_VERSION = "0.4.59"
+PANEL_VERSION = "0.4.68"
 _DATA_LORAWAN = "radioha_lorawan_config"
 _DATA_ESPHOME_RADIO = "radioha_esphome_radio_keys"
 _LORAWAN_SCHEMA = vol.Schema({
@@ -73,6 +73,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     websocket_api.async_register_command(hass, ws_approve_lorawan_join)
     websocket_api.async_register_command(hass, ws_configure_lorawan_device)
     websocket_api.async_register_command(hass, ws_remove_lorawan_device)
+    websocket_api.async_register_command(hass, ws_lorawan_tx_power)
+    websocket_api.async_register_command(hass, ws_lorawan_plugin_settings)
+    websocket_api.async_register_command(hass, ws_lorawan_plugin_action)
+    websocket_api.async_register_command(hass, ws_lorawan_place)
     websocket_api.async_register_command(hass, ws_lorawan_gateway_power)
     websocket_api.async_register_command(hass, ws_gateway_wifi_scan)
     websocket_api.async_register_command(hass, ws_lorawan_profiles)
@@ -408,6 +412,75 @@ async def ws_configure_lorawan_device(hass: HomeAssistant, connection: websocket
         return
     try:
         view = await hub.async_configure_lorawan_device(msg["key"], msg.get("profile"), msg.get("interval_minutes"))
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "configure_failed", str(err))
+    else:
+        connection.send_result(msg["id"], view)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/device/settings", vol.Required("key"): str,
+                                  vol.Required("values"): {str: vol.Any(bool, int, float, str)}})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_lorawan_plugin_settings(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Ask a device to change settings that its profile declares."""
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        view = await hub.async_set_lorawan_plugin_settings(msg["key"], msg["values"])
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "configure_failed", str(err))
+    else:
+        connection.send_result(msg["id"], view)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/device/action", vol.Required("key"): str,
+                                  vol.Required("name"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_lorawan_plugin_action(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Queue the command behind one of the buttons a device's profile declares."""
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        view = await hub.async_run_lorawan_action(msg["key"], msg["name"])
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "configure_failed", str(err))
+    else:
+        connection.send_result(msg["id"], view)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/place", vol.Required("key"): str,
+                                  vol.Required("mac"): str, vol.Optional("name", default=""): str,
+                                  vol.Optional("offset", default=0): vol.All(int, vol.Range(min=-30, max=30))})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_lorawan_place(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    """Name the place of a beacon or access point a tracker heard, or forget it with an empty name."""
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        view = await hub.async_set_place(msg["key"], msg["mac"], msg["name"], msg["offset"])
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "configure_failed", str(err))
+    else:
+        connection.send_result(msg["id"], view)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/device/tx_power", vol.Required("key"): str,
+                                  vol.Required("mode"): vol.In(["off", "auto", "fixed"]),
+                                  vol.Optional("reserve", default=10): vol.All(int, vol.Range(min=3, max=25)),
+                                  vol.Optional("second", default=False): bool,
+                                  vol.Optional("lowest_dbm", default=10): vol.All(int, vol.Range(min=2, max=30)),
+                                  vol.Optional("level_dbm", default=30): vol.All(int, vol.Range(min=2, max=30))})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_lorawan_tx_power(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        view = await hub.async_set_lorawan_tx_power(msg["key"], msg["mode"], msg["reserve"], msg["second"],
+                                                    msg["lowest_dbm"], msg["level_dbm"])
     except (ValueError, OSError) as err:
         connection.send_error(msg["id"], "configure_failed", str(err))
     else:
