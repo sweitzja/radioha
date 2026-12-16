@@ -1,8 +1,9 @@
 """ESPHome sensor catalogs and reports carried as LoRaWAN application payloads.
 
 A node running the `radioha_lorawan` ESPHome component sends its sensor catalog on port 201 and its readings on
-port 202. The bodies are the same as the `esphome_radio` protocol's; LoRaWAN supplies the join, the encryption and
-the replay protection. Each payload is one fragment: index, count, then up to 180 bytes.
+port 202. A report names its catalog by fingerprint; when RadioHA does not hold that one, it asks for it on port 201.
+The bodies are the same as the `esphome_radio` protocol's; LoRaWAN supplies the join, the encryption and the replay
+protection. Each payload is one fragment: index, count, then up to 180 bytes.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from . import esphome_radio
 CATALOG_PORT = 201
 REPORT_PORT = 202
 PORTS = (CATALOG_PORT, REPORT_PORT)
+LIST_REQUEST = b"\x01"      # sent to the node on CATALOG_PORT: send the catalog again, and the report it belongs to
 _ASSEMBLY_TIMEOUT = 60
 _MAX_FRAGMENTS = 100
 
@@ -38,6 +40,11 @@ class Assembler:
             return None
         self._parts.pop(slot, None)
         return b"".join(chunks[i] for i in range(count))
+
+
+def list_unknown(port: int, payload: bytes, schema: str | None) -> bool:
+    """Whether a report's first fragment belongs to another catalog than the one held (its fingerprint, or None)."""
+    return port == REPORT_PORT and len(payload) >= 6 and payload[0] == 0 and payload[2:6].hex() != schema
 
 
 def apply(dev: dict, port: int, message: bytes, now: float) -> tuple[bool, str]:

@@ -89,12 +89,12 @@ void Sx1276::tune_(uint32_t frequency, uint8_t spreading_factor, bool wide, bool
   this->write_(REG_IRQ_FLAGS, 0xFF);
 }
 
-bool Sx1276::send(const uint8_t *data, size_t size, uint32_t frequency, uint8_t spreading_factor) {
+bool Sx1276::send(const uint8_t *data, size_t size, uint32_t frequency, uint8_t spreading_factor, bool wide) {
   if (size == 0 || size > 255) {
     return false;
   }
-  this->tune_(frequency, spreading_factor, false, false);
-  this->write_(REG_PA_CONFIG, 0x80 | (std::clamp<uint8_t>(this->tx_power_, 2, 17) - 2));   // the PA_BOOST pin
+  this->tune_(frequency, spreading_factor, wide, false);
+  this->write_(REG_PA_CONFIG, 0x80 | (std::clamp<int>(this->tx_power_, 2, 17) - 2));   // the PA_BOOST pin
   this->write_(REG_PA_DAC, 0x84);
   this->write_(REG_OCP, 0x2F);             // up to 120 mA
   this->enable();

@@ -387,6 +387,8 @@ class RadioHAHub:
             return (self._gateway_name(gw), gw.get("last_seen") or None) if gw else (key, None)
 
         self.lorawan_joins.gateway_info = gateway_info
+        self.lorawan_joins.node_schema = (
+            lambda dev_eui: self.tracker.devices.get(f"lorawan:{dev_eui}", {}).get("esphome_schema"))
         for eui in gateways:
             self.tracker.gateways[f"lorawan-{eui}"]["lorawan"]["tx_power"] = self.lorawan_joins.power(eui)
         for device in self.lorawan_joins.joined_devices():

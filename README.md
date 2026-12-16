@@ -157,7 +157,7 @@ turns them into soil moisture, temperature, humidity and battery entities, with 
 Any gateway running the standard packet forwarder, pointed at Home Assistant. Devices join, are decoded by a
 profile and become entities. See [LoRaWAN inside Home Assistant](#lorawan-inside-home-assistant).
 
-### 8. Your own battery or solar sensors with ESPHome (SX1276 LoRa, or ESP-NOW)
+### 8. Your own battery or solar sensors with ESPHome (SX1276 or SX1262 LoRa, or ESP-NOW)
 
 Write an ordinary ESPHome YAML with sensors in it, leave Wi-Fi out, and the node reports over LoRaWAN or ESP-NOW.
 See [ESPHome nodes with no Wi-Fi](#esphome-nodes-with-no-wi-fi).
@@ -375,7 +375,7 @@ sensor and text sensor in the YAML by themselves and describe them to RadioHA in
 entities appear in Home Assistant with names, units and device classes and no extra setup.
 
 - **`radioha_lorawan`** makes the node a real LoRaWAN Class A device. With a `lora:` block it drives an
-  SX1276/RFM95 itself (US915); without one it carries the same LoRaWAN messages over ESP-NOW to any RadioHA gateway
+  SX1276/RFM95 or SX1262 itself (US915); without one it carries the same LoRaWAN messages over ESP-NOW to any RadioHA gateway
   on the same Wi-Fi channel.
 - **`radioha_reporter`** is the simpler one-way reporter over ESP-NOW or raw LoRa with a per-node key.
 
@@ -483,6 +483,7 @@ What this was built and run on. Other boards with the same chips should work wit
 | 433 MHz gateway | ESP32-S3 (PoE) | CC1101 | [`esphome/radioha-gateway.yaml`](esphome/radioha-gateway.yaml) |
 | Raw LoRa gateway | Seeed XIAO ESP32-S3 | RFM95W (SX1276) | [`esphome/radioha-makerfabs.yaml`](esphome/radioha-makerfabs.yaml) |
 | LoRaWAN gateway | LilyGO T-SX1302 | SX1302, 8 channels | Not here: any gateway running the Semtech UDP packet forwarder |
+| LoRaWAN node with a debugging screen | Heltec WiFi LoRa 32 V4 | SX1262 | [`esphome/heltec-v4/`](esphome/heltec-v4/) |
 | Solar LoRaWAN node | Makerfabs SenseLora Soil Moisture (SLSM003) | SX1276 | [`esphome/radioha-senselora-soil.yaml`](esphome/radioha-senselora-soil.yaml) |
 | ESP-NOW node | Any ESP32-S3 dev board | built-in Wi-Fi radio | [`esphome/radioha-espnow-node.yaml`](esphome/radioha-espnow-node.yaml) |
 

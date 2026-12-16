@@ -14,7 +14,7 @@
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
-#include "sx1276.h"
+#include "lora_radio.h"
 
 #include <span>
 
@@ -251,9 +251,14 @@ bool x25519(uint8_t *private_key, uint8_t *public_key, const uint8_t *peer, uint
   return ok;
 }
 
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
 // US915: eight 125 kHz uplink channels in each sub-band; the answer comes on one of eight 500 kHz channels.
 constexpr uint32_t UPLINK_BASE_HZ = 902300000, UPLINK_STEP_HZ = 200000;
+constexpr uint32_t WIDE_BASE_HZ = 903000000, WIDE_STEP_HZ = 1600000;   // the one 500 kHz uplink channel of each sub-band
+constexpr uint8_t WIDE_RATE = 4;                                       // DR4: SF8 at 500 kHz, half the time on air of SF7
+constexpr uint8_t RETRIED = 0x80;   // in link_missed_: this unanswered check has had its one try again as it was
+// The spreading factor a data rate sends at.
+constexpr uint8_t rate_sf(uint8_t rate) { return rate == WIDE_RATE ? 8 : 10 - rate; }
 constexpr uint32_t DOWNLINK_BASE_HZ = 923300000, DOWNLINK_STEP_HZ = 600000;
 constexpr uint8_t RX2_SPREADING_FACTOR = 12;
 constexpr uint32_t JOIN_DELAY = 5000, DATA_DELAY = 1000;   // from the end of a message to the first receive window
@@ -466,7 +471,7 @@ void Node::setup() {
   if (this->probation_) {
     ESP_LOGW(TAG, "New firmware on trial: it is kept once RadioHA answers");
   }
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
   if (this->radio_ != nullptr && !this->radio_->begin()) {
     ESP_LOGE(TAG, "The LoRa radio does not answer. Check its pins and power.");
     this->mark_failed();
@@ -474,7 +479,7 @@ void Node::setup() {
   }
 #endif
   if (this->radio_ != nullptr) {
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
     this->max_power_ = this->radio_->tx_power();
 #endif
     if (this->adaptive_) {
@@ -519,6 +524,18 @@ void Node::contact_() {
   trouble_seal();
 }
 
+int Node::power_dbm_(uint8_t power_index) const {
+  return std::max(2, std::min<int>(this->max_power_, 30 - 2 * power_index));
+}
+
+const char *Node::radio_chip() const {
+#ifdef USE_RADIOHA_LORA
+  return this->radio_ != nullptr ? this->radio_->describe() : "";
+#else
+  return "";
+#endif
+}
+
 void Node::use_rate_(uint8_t rate, uint8_t power_index) {
   if (rate != this->data_rate_) {
     this->set_data_rate(rate);
@@ -527,23 +544,24 @@ void Node::use_rate_(uint8_t rate, uint8_t power_index) {
     }
   }
   this->power_index_ = power_index;
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
   if (this->radio_ != nullptr) {
-    this->radio_->set_tx_power(std::clamp<int>(std::min<int>(this->max_power_, 30 - 2 * power_index), 2, 17));
+    this->radio_->set_tx_power(this->power_dbm_(power_index));
   }
 #endif
 }
 
 void Node::adr_request_(uint8_t count, uint8_t rate, uint8_t power_index) {
   // LinkADRReq. The channel mask is acknowledged and not used: this node keeps to its sub-band, which RadioHA leaves on.
-  const bool rate_ok = this->adaptive_ && (rate == 15 || (rate >= 1 && rate <= 3));
+  const bool rate_ok = this->adaptive_ && (rate == 15 || (rate >= 1 && rate <= WIDE_RATE));
   const bool power_ok = this->adaptive_ && (power_index == 15 || power_index <= 14);
   const uint8_t status = 0x01 | (rate_ok ? 0x02 : 0) | (power_ok ? 0x04 : 0);
   if (status == 0x07) {
     const uint8_t new_rate = rate == 15 ? this->data_rate_ : rate;
     const uint8_t new_power = power_index == 15 ? this->power_index_ : power_index;
-    ESP_LOGI(TAG, "RadioHA set the data rate: SF%u (was SF%u), transmit power %d dBm", 10 - new_rate, 10 - this->data_rate_,
-             std::clamp<int>(std::min<int>(this->max_power_, 30 - 2 * new_power), 2, 17));
+    ESP_LOGI(TAG, "RadioHA set the data rate: SF%u%s (was SF%u), transmit power %d dBm", rate_sf(new_rate),
+             new_rate == WIDE_RATE ? " at 500 kHz" : "", rate_sf(this->data_rate_),
+             this->power_dbm_(new_power));
     this->use_rate_(new_rate, new_power);
   } else {
     ESP_LOGW(TAG, "RadioHA asked for data rate %u, power step %u: not possible here", rate, power_index);
@@ -554,20 +572,26 @@ void Node::adr_request_(uint8_t count, uint8_t rate, uint8_t power_index) {
 }
 
 void Node::back_off_(uint32_t now) {
-  // A link check went unanswered. Before counting it towards joining again, send more robustly and ask once more:
-  // first at full power, then one data rate slower each time.
+  // A link check went unanswered. The first time it is only asked again with the next message: one lost answer (Home
+  // Assistant restarting, say) is no reason to spend more power. After that, before counting it towards joining again,
+  // send more robustly and ask once more: first at full power, then one data rate slower each time.
   if (!this->adaptive_ || !this->joined_ || !this->link_waiting_ || this->update_active_ || this->test_waiting_ ||
       this->radio_state_ != RADIO_IDLE || (this->power_index_ == 0 && this->data_rate_ <= 1) ||
       !due(now, this->link_asked_ + BACK_OFF_GAP)) {
     return;
   }
   this->note_missed_();
-  if (this->power_index_ != 0) {
-    this->use_rate_(this->data_rate_, 0);
+  if ((this->link_missed_ & RETRIED) == 0) {
+    this->link_missed_ |= RETRIED;
+    ESP_LOGW(TAG, "No answer from RadioHA: asking once more before sending stronger");
   } else {
-    this->use_rate_(this->data_rate_ - 1, 0);
+    if (this->power_index_ != 0) {
+      this->use_rate_(this->data_rate_, 0);
+    } else {
+      this->use_rate_(this->data_rate_ - 1, 0);
+    }
+    ESP_LOGW(TAG, "No answer from RadioHA: sending at SF%u and full power now", rate_sf(this->data_rate_));
   }
-  ESP_LOGW(TAG, "No answer from RadioHA: sending at SF%u and full power now", 10 - this->data_rate_);
   this->link_waiting_ = false;
   this->next_link_check_ = now;   // asked again with the next message
   this->store_(false);
@@ -579,8 +603,11 @@ void Node::dump_config() {
                 this->dev_eui_[2], this->dev_eui_[1], this->dev_eui_[0], unsigned(this->channels_.size()),
                 YESNO(this->joined_));
   if (this->radio_ != nullptr) {
+#ifdef USE_RADIOHA_LORA
+    ESP_LOGCONFIG(TAG, "  Chip: %s, up to %d dBm", this->radio_->describe(), this->max_power_);
+#endif
     ESP_LOGCONFIG(TAG, "  Radio: LoRa, US915 sub-band %u, SF%u at 125 kHz, pieces of %u bytes\n  Data rate: %s", this->sub_band_,
-                  10 - this->data_rate_, unsigned(this->chunk_size_),
+                  rate_sf(this->data_rate_), unsigned(this->chunk_size_),
                   this->adaptive_ ? "adaptive, set by RadioHA" : "fixed");
   }
   ESP_LOGCONFIG(TAG, "  Key: %s", this->agreed_key_ ? "private, agreed with RadioHA over the air"
@@ -652,7 +679,7 @@ bool Node::restore_() {
   this->since_check_ = saved.since_check;
   this->link_missed_ = saved.link_missed;
   this->link_waiting_ = saved.link_waiting;
-  if (this->adaptive_ && saved.rate >= 1 && saved.rate <= 3 && saved.power_index <= 14) {
+  if (this->adaptive_ && saved.rate >= 1 && saved.rate <= WIDE_RATE && saved.power_index <= 14) {
     this->use_rate_(saved.rate, saved.power_index);
   }
   this->joined_ = true;
@@ -848,15 +875,26 @@ void Node::send_join_() {
 }
 
 void Node::transmit_(std::vector<uint8_t> packet, bool join) {
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
   if (this->radio_ != nullptr) {
-    this->radio_channel_ = esp_random() % 8;
-    const uint32_t frequency = UPLINK_BASE_HZ + UPLINK_STEP_HZ * (8 * (this->sub_band_ - 1) + this->radio_channel_);
+    // DR4 has one channel in each sub-band, 500 kHz wide; its answer comes on the downlink channel of the same number.
+    const bool wide = this->data_rate_ == WIDE_RATE;
+    this->radio_channel_ = wide ? (this->sub_band_ - 1) % 8 : esp_random() % 8;
+    const uint32_t frequency = wide ? WIDE_BASE_HZ + WIDE_STEP_HZ * (this->sub_band_ - 1)
+                                    : UPLINK_BASE_HZ + UPLINK_STEP_HZ * (8 * (this->sub_band_ - 1) + this->radio_channel_);
+    const uint8_t spreading_factor = rate_sf(this->data_rate_);
     const uint32_t started = millis();
-    const bool sent = this->radio_->send(packet.data(), packet.size(), frequency, 10 - this->data_rate_);
+    const bool sent = this->radio_->send(packet.data(), packet.size(), frequency, spreading_factor, wide);
     this->radio_sent_ = millis();
-    ESP_LOGD(TAG, "%s %u bytes on %.1f MHz at SF%u in %u ms", sent ? "Sent" : "Could not send", unsigned(packet.size()),
-             frequency / 1e6, 10 - this->data_rate_, unsigned(this->radio_sent_ - started));
+    this->last_frequency_ = frequency;
+    this->last_airtime_ = this->radio_sent_ - started;
+    this->last_size_ = packet.size();
+    this->frames_sent_++;
+    if (!sent) {
+      this->send_failures_++;
+    }
+    ESP_LOGD(TAG, "%s %u bytes on %.1f MHz at SF%u%s in %u ms", sent ? "Sent" : "Could not send", unsigned(packet.size()),
+             frequency / 1e6, spreading_factor, wide ? " (500 kHz)" : "", unsigned(this->radio_sent_ - started));
     if (this->update_active_) {
       // During a firmware update RadioHA sends pieces back to back; the usual two windows do not apply.
       this->radio_listen_(UPDATE_BURST_HZ, this->update_sf_);
@@ -865,7 +903,7 @@ void Node::transmit_(std::vector<uint8_t> packet, bool join) {
     }
     this->radio_delay_ = join ? JOIN_DELAY : DATA_DELAY;
     // First window: the downlink channel paired with the one just used, at the matching 500 kHz rate.
-    this->radio_listen_(DOWNLINK_BASE_HZ + DOWNLINK_STEP_HZ * this->radio_channel_, 10 - this->data_rate_);
+    this->radio_listen_(DOWNLINK_BASE_HZ + DOWNLINK_STEP_HZ * this->radio_channel_, std::max<uint8_t>(7, 10 - this->data_rate_));
     this->radio_state_ = RADIO_RX1;
     return;
   }
@@ -876,13 +914,13 @@ void Node::transmit_(std::vector<uint8_t> packet, bool join) {
 }
 
 void Node::radio_listen_(uint32_t frequency, uint8_t spreading_factor) {
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
   this->radio_->listen(frequency, spreading_factor);
 #endif
 }
 
 void Node::radio_close_() {
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
   if (this->radio_ != nullptr && this->radio_state_ != RADIO_IDLE) {
     this->radio_->sleep();
   }
@@ -891,7 +929,7 @@ void Node::radio_close_() {
 }
 
 void Node::radio_loop_(uint32_t now) {
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
   std::vector<uint8_t> packet;
   float rssi, snr;
   if (this->radio_->read(packet, rssi, snr)) {
@@ -903,7 +941,7 @@ void Node::radio_loop_(uint32_t now) {
 #endif
   const uint32_t first = this->radio_sent_ + this->radio_delay_;
   if (this->radio_state_ == RADIO_RX1 && due(now, first + RX1_LENGTH)) {
-#ifdef USE_RADIOHA_SX127X
+#ifdef USE_RADIOHA_LORA
     this->radio_listen_(DOWNLINK_BASE_HZ, RX2_SPREADING_FACTOR);
 #endif
     this->radio_state_ = RADIO_RX2;
@@ -920,6 +958,8 @@ void Node::heard(const uint8_t *data, size_t size, float rssi, float snr) {
     // Meant for this node and genuine: nothing else is coming in this pair of windows.
     this->last_rssi_ = rssi;
     this->last_snr_ = snr;
+    this->last_heard_ = millis();
+    this->frames_heard_++;
     if (this->radio_state_ == RADIO_BURST) {
       return;                              // more pieces of the firmware follow
     }
@@ -1042,6 +1082,13 @@ void Node::accept_downlink_(const uint8_t *data, size_t size) {
       this->accept_key_(payload.data(), payload.size());
       return;
     }
+    if (port == CATALOG_PORT) {
+      // RadioHA does not hold the catalog the last report belongs to, so it could not use that report: send both.
+      ESP_LOGI(TAG, "RadioHA asked for the sensor list");
+      this->next_setup_ = this->next_report_ = millis();
+      this->reported_ = false;                                    // no sleep before they are out
+      return;
+    }
     if (this->message_trigger_ != nullptr) {
       this->message_trigger_->trigger(port, std::move(payload));
     }
@@ -1084,7 +1131,7 @@ void Node::send_uplink_(bool has_port, uint8_t port, const uint8_t *payload, siz
       if (due(now, this->link_asked_ + BACK_OFF_GAP)) {
         this->note_missed_();   // a check asked seconds ago (a firmware on trial asks every time) is not a miss yet
       }
-      if (++this->link_missed_ >= LINK_MISSES) {
+      if ((++this->link_missed_ & ~RETRIED) >= LINK_MISSES) {
         this->rejoin_("RadioHA stopped answering", 1);
         return;
       }
@@ -1253,14 +1300,15 @@ void Node::loop() {
       return static_cast<uint8_t>(std::isfinite(value) ? static_cast<int8_t>(std::clamp(std::lround(value), -127L, 127L)) : int8_t(-128));
     };
     const uint32_t gap = this->trouble_gap_;
-    const uint8_t told[20] = {
+    // The last byte is the power step in use now, so RadioHA knows whether the node went back to full power.
+    const uint8_t told[21] = {
         0x01, static_cast<uint8_t>(this->radio_ != nullptr ? 1 : 0), trouble.restart, trouble.missed, trouble.from_rate,
         this->data_rate_, static_cast<uint8_t>(std::min<uint16_t>(255, trouble.joins)),
         static_cast<uint8_t>(trouble.sent), static_cast<uint8_t>(trouble.sent >> 8),
         static_cast<uint8_t>(trouble.since), static_cast<uint8_t>(trouble.since >> 8),
         static_cast<uint8_t>(trouble.since >> 16), static_cast<uint8_t>(trouble.since >> 24),
         static_cast<uint8_t>(gap), static_cast<uint8_t>(gap >> 8), static_cast<uint8_t>(gap >> 16), static_cast<uint8_t>(gap >> 24),
-        whole(this->last_rssi_), whole(this->last_snr_), trouble.rejoin};
+        whole(this->last_rssi_), whole(this->last_snr_), trouble.rejoin, this->power_index_};
     ESP_LOGW(TAG, "Telling RadioHA what happened: %u unanswered check(s), %u message(s) sent meanwhile, %s, restart reason %u",
              trouble.missed, trouble.sent, trouble.rejoin != 0 ? "joined again" : "kept the session", trouble.restart);
     trouble.missed = trouble.rejoin = trouble.restart = 0;

@@ -55,6 +55,11 @@ a radio. The first radio is ESP-NOW; it is not LoRaWAN in the standard's sense a
 - **Joining:** the node sends a join request every 10 seconds (once a minute after five minutes). It appears under
   LoRaWAN joins in the panel; approve it with the node's key. The next request is answered and the node sends its
   sensor catalog (port 201) and then its readings (port 202) at `update_interval`.
+- **Sensor list:** the catalog goes out at a start, after a change (new firmware) and once a day
+  (`setup_interval`, 24 h). RadioHA keeps it on disk. Each report carries the catalog's fingerprint; when RadioHA does
+  not hold that catalog (its message was lost, the node was removed, an old backup was restored) it answers the
+  report with `01` on port 201, at most once in two minutes, and the node sends the catalog and the report again
+  before it sleeps. Firmware from before 2026-12-16 ignores the request and repeats the catalog hourly.
 - **Open key:** leave `app_key` out and the node uses the well-known open key (all zeros). RadioHA recognises it
   and approval is one click with no key to type. Anyone in radio range could read or fake that node's readings, so use
   it for sensors only; approval is still required, so a stray node cannot add itself.
@@ -73,7 +78,7 @@ a radio. The first radio is ESP-NOW; it is not LoRaWAN in the standard's sense a
   rejoin (RadioHA stopped answering link checks, or the key changed) discards the saved session.
 - **Deep sleep:** `can_sleep()` is true once the report is out and no answer is being waited for (500 ms after the
   last uplink for commands, up to 2 s for a link check; before approval, 2 s after a join request). Link checks and
-  the hourly catalog are counted in reports rather than time, so they still happen on a node that sleeps. Commands
+  the daily catalog are counted in reports rather than time, so they still happen on a node that sleeps. Commands
   reach a sleeping node only right after one of its reports.
 
 With `deep_sleep:` in a configuration, ESPHome's `espnow` component listens for only 50 ms in every 100 ms, which loses about half of RadioHA's answers (single broadcasts that are not repeated); two missed link checks make the node join again. `radioha_lorawan` turns that duty cycle off, so the radio listens the whole time the node is awake.
@@ -84,15 +89,16 @@ With `deep_sleep:` in a configuration, ESPHome's `espnow` component listens for 
 
 Not done: channel scanning and firmware updates over the radio.
 
-## LoRaWAN over a LoRa radio (SX1276 / RFM95)
+## LoRaWAN over a LoRa radio (SX1276 / RFM95 / SX1262)
 
-With a `lora:` block in place of `on_packet`, `radioha_lorawan` drives an SX1276/RFM95 itself and the node is a real
+With a `lora:` block in place of `on_packet`, `radioha_lorawan` drives an SX1276/RFM95 or SX1262 itself and the node is a real
 LoRaWAN Class A device on US915. Any LoRaWAN gateway that forwards to RadioHA (the LilyGO packet forwarder) carries
 it; joining, the open key, the private key over the air, the catalog and the reports are exactly as above.
 
 - **Example:** `esphome/radioha-senselora-soil.yaml` (Makerfabs SenseLora Soil Moisture board, see
   `MAKERFABS_SENSELORA_SOIL.md`). It needs `spi:` and, under `radioha_lorawan:`, `lora:` with `cs_pin`, `rst_pin`,
-  optionally `power_pin` (a supply switch, high is on) and `tx_power` (2 to 17 dBm, PA_BOOST pin). No Wi-Fi and no
+  optionally `power_pin` (a supply switch, high is on) and `tx_power` (2 to 17 dBm, PA_BOOST pin).
+  For an SX1262 add `type: sx1262` and `busy_pin`, and for most boards `tcxo_voltage` (see [the Heltec V4 folder](../esphome/heltec-v4/README.md)). No Wi-Fi and no
   secrets. Do not add ESPHome's `sx127x:` component for the same chip.
 - **Own driver:** `sx1276.cpp` is about 150 lines and uses only the SPI bus, no interrupt pin (the node asks the
   chip whether a frame has arrived). ESPHome's `sx127x` component is not used: it has no inverted-chirp setting,
@@ -101,16 +107,24 @@ it; joining, the open key, the private key over the air, the catalog and the rep
   0x34. Data rate 3 (SF7), 2 (SF8) or 1 (SF9). Catalog and report pieces are 180, 100 or 36 bytes to fit it.
 - **Adaptive data rate (`adaptive_data_rate`, on by default):** the node joins at SF9, the rate that reaches
   furthest, and sets the ADR bit. RadioHA raises it with a LinkADRReq once it has ten messages and the best
-  signal-to-noise ratio leaves 10 dB over what the faster rate needs (one step per 3 dB of room, SF7 at most). The
-  node obeys data rates 1 to 3 and the transmit-power step (2 dB each below 30 dBm, never above `tx_power`; RadioHA
-  does not lower power today), acknowledges the channel mask without using it, and keeps rate and power through
-  sleep. A part-sent catalog or report starts again in the new piece size. Going slower is the node's job: when a
-  link check gets no answer it goes to full power, then one rate slower, and asks again with its next message; only
+  signal-to-noise ratio leaves 10 dB over what the faster rate needs (one step per 3 dB of room, up to SF7). From
+  SF7 it goes on to DR4, SF8 at 500 kHz, which halves the time on air: only when even the weakest of the last ten
+  messages keeps its reserve there (DR4 costs about 4 dB), so power need not come back up for it. A RadioHA node is
+  asked straight away, because it finds its own way back; any other device only once its best gateway has been
+  seen to hear the 500 kHz channel. If a device refuses DR4, is still heard at the old rate three messages later,
+  or falls back from it, RadioHA leaves it at SF7 for a day. The node obeys data rates 1 to 4 and the
+  transmit-power step (2 dB each below 30 dBm, never above `tx_power`), acknowledges the channel mask without
+  using it, and keeps rate and power through sleep. DR4 goes out on the one 500 kHz channel of its sub-band
+  (903.0 MHz + 1.6 MHz for each sub-band after the first); a join is never sent there. A part-sent catalog or
+  report starts again in the new piece size. Going slower is the node's job: when a link check gets no answer it
+  first only asks again with its next message, as it was (one lost answer, such as Home Assistant restarting, is
+  no reason to spend more power); after a second it goes to full power, then one rate slower each time; only
   unanswered checks at SF9 count towards joining again. RadioHA sees the slower rate, drops its old readings and
   measures ten messages before raising it again. The device page shows which of these is happening. With
   `adaptive_data_rate: false` the node stays at `data_rate`. Tested on the bench: raised SF9 to SF7 on the tenth
   message; one missed check (Home Assistant restarting) took it to SF8, and it was raised again ten messages later.
-  Not tested at real distance.
+  Not tested at real distance. DR4 and the one free retry are unit-tested on RadioHA's side only; on the node they
+  were first run on the SenseLora Soil board in the field.
 - **History:** the node's own log comes out of its USB port only, and nothing is kept on it. RadioHA keeps the
   record instead: the device page has a History list (the last 100 entries, kept across restarts of Home Assistant)
   with each join and rejoin, data rate raised, node slowed by itself, count of messages that were not heard (from

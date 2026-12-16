@@ -1,0 +1,301 @@
+# Heltec WiFi LoRa 32 V4 (ESP32-S3, SX1262 with an amplifier, 128x64 OLED): a LoRaWAN node for RadioHA with a
+# debugging screen. It joins through any LoRaWAN gateway that forwards to RadioHA (US915, sub-band 2 by default).
+# Wi-Fi is there for logs and updates only: the readings travel over LoRa, with or without it.
+# Board notes: README.md in this folder. Never send without the LoRa antenna attached: the amplifier can be damaged.
+#
+# PRG button: click = next page (or wake the screen), hold 1 to 3 seconds = link test, hold 8 seconds = drop the key
+# agreed with RadioHA (after removing the node from RadioHA).
+substitutions:
+  node_name: radioha-heltec-v4
+  node_title: Heltec V4
+  tx_power: "17"          # dBm at the antenna connector, amplifier included; the board can do 28
+  screen_minutes: "30"    # the OLED wears where it stays lit, so it goes dark this long after the last press; 0 = never
+
+esphome:
+  name: ${node_name}
+  friendly_name: ${node_title}
+  on_boot:
+    # Before the I2C bus starts, switch on "Vext" (the OLED and the Vext header pins): an unpowered screen holds the
+    # bus down. Set directly, because an output would switch itself off again in its own setup. GPIO37 connects the
+    # battery to its measuring pin.
+    - priority: 1100
+      then:
+        - lambda: |-
+            gpio_set_direction(GPIO_NUM_36, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_36, 0);
+            gpio_set_direction(GPIO_NUM_37, GPIO_MODE_OUTPUT);
+            gpio_set_level(GPIO_NUM_37, 1);
+            delay(50);
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: quad               # 2 MB inside the ESP32-S3R2
+  speed: 80MHz
+
+logger:
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s       # a LoRa node works without Wi-Fi
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret radioha_heltec_api_key
+  actions:
+    # Shows a page (1 to 3, 0 = leave it) and writes the screen to the log, to look at it from afar: 8 rows of
+    # 128 columns, 8 pixels to a byte, lowest bit on top.
+    - action: log_screen
+      variables:
+        page: int
+      then:
+        - script.execute: wake_screen
+        - lambda: |-
+            if (page == 1) id(screen).show_page(id(radio_page));
+            if (page == 2) id(screen).show_page(id(network_page));
+            if (page == 3) id(screen).show_page(id(board_page));
+            id(screen).update();
+            struct Peek : public display::DisplayBuffer {
+              static const uint8_t *pixels(display::DisplayBuffer *screen) { return screen->*(&Peek::buffer_); }
+            };
+            const uint8_t *pixels = Peek::pixels(id(screen));
+            for (int row = 0; pixels != nullptr && row < 8; row++) {
+              char line[257];
+              for (int i = 0; i < 128; i++) snprintf(line + 2 * i, 3, "%02x", pixels[row * 128 + i]);
+              ESP_LOGI("screen", "%d %s", row, line);
+            }
+
+ota:
+  - platform: esphome
+    password: !secret radioha_heltec_ota_password
+
+external_components:
+  - source: github://sweitzja/radioha@main   # in a clone of the repository: {type: local, path: ../components}
+    components: [radioha_lorawan]
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO10
+  miso_pin: GPIO11
+
+i2c:
+  sda: GPIO17
+  scl: GPIO18
+  frequency: 400kHz
+  scan: false
+
+radioha_lorawan:
+  id: radioha_node
+  lora:
+    type: sx1262
+    cs_pin: GPIO8
+    rst_pin: GPIO12
+    busy_pin: GPIO13
+    tcxo_voltage: 1.8V
+    front_end: heltec_v4   # finds out by itself whether the amplifier is a GC1109 (to V4.2) or a KCT8103L (V4.3)
+    tx_power: ${tx_power}
+  # app_key: !secret radioha_lorawan_app_key   # leave out to start on the open key and get a private key over the air
+  update_interval: 5min
+  link_check_interval: 30min
+  adaptive_data_rate: true
+  sub_band: 2
+
+output:
+  - platform: gpio
+    id: led
+    pin: GPIO35
+
+globals:
+  - id: screen_until       # millis() at which the screen goes dark
+    type: uint32_t
+    initial_value: "60000 * ${screen_minutes}"
+  - id: screen_dark
+    type: bool
+    initial_value: "false"
+
+script:
+  - id: wake_screen
+    then:
+      - lambda: |-
+          id(screen_until) = millis() + 60000u * ${screen_minutes};
+          if (id(screen_dark)) {
+            id(screen).turn_on();
+            id(screen_dark) = false;
+          }
+
+interval:
+  - interval: 50ms         # white LED: lit while the radio sends or waits for an answer
+    then:
+      - lambda: id(led).set_state(id(radioha_node).radio_listening());
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (${screen_minutes} > 0 && !id(screen_dark) && int32_t(millis() - id(screen_until)) >= 0) {
+            id(screen).turn_off();
+            id(screen_dark) = true;
+          }
+
+binary_sensor:
+  - platform: gpio
+    id: prg_button
+    internal: true
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms
+    on_multi_click:
+      - timing:
+          - ON for at most 800ms
+        then:
+          - lambda: if (!id(screen_dark)) id(screen).show_next_page();
+          - script.execute: wake_screen
+          - component.update: screen
+      - timing:
+          - ON for 1s to 3s
+        then:
+          - script.execute: wake_screen
+          - display.page.show: radio_page
+          - lambda: id(radioha_node).check_link();
+      - timing:
+          - ON for at least 8s
+        then:
+          - lambda: id(radioha_node).forget_key();
+
+sensor:
+  - platform: adc
+    id: battery_voltage
+    name: Battery voltage
+    pin: GPIO1
+    attenuation: 2.5db
+    device_class: voltage
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 30s
+    samples: 8
+    filters:
+      - multiply: 5.12     # 390k over 100k, with the correction Meshtastic uses for this board
+  - platform: internal_temperature
+    id: chip_temperature
+    name: Chip temperature
+    update_interval: 30s
+  - platform: uptime
+    name: Uptime
+    update_interval: 60s
+  - platform: wifi_signal
+    id: wifi_level
+    name: Wi-Fi signal
+    update_interval: 30s
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_address
+      internal: true
+
+font:
+  # Tried on the real pixels: at this size many fonts, those with a slashed zero above all, make a 0 look like an 8.
+  - file: "gfonts://Roboto"
+    id: small
+    size: 11
+    glyphsets: [GF_Latin_Kernel]
+    glyphs: ["°"]
+
+display:
+  - platform: ssd1306_i2c
+    id: screen
+    model: "SSD1306 128x64"
+    reset_pin: GPIO21
+    address: 0x3C
+    update_interval: 500ms
+    pages:
+      # LoRa: is it joined, what was sent last, what was heard last, how good is the link
+      - id: radio_page
+        lambda: |-
+          auto &node = *id(radioha_node);
+          const uint32_t now = millis();
+          auto ago = [now](uint32_t at) -> std::string {
+            if (at == 0) return "never";
+            const uint32_t s = (now - at) / 1000;
+            return s < 100 ? str_sprintf("%us", (unsigned) s) : s < 6000 ? str_sprintf("%um", (unsigned) (s / 60))
+                                                                        : str_sprintf("%uh", (unsigned) (s / 3600));
+          };
+          const uint8_t rate = node.data_rate();
+          const bool wide = rate == 4;
+          it.filled_rectangle(0, 0, 128, 12);
+          it.printf(2, 0, id(small), COLOR_OFF, "%s", node.is_failed() ? "RADIO FAIL" : node.is_joined() ? "JOINED" : "JOINING");
+          it.printf(126, 0, id(small), COLOR_OFF, TextAlign::TOP_RIGHT, "SF%u%s %ddBm", wide ? 8 : 10 - rate, wide ? "w" : "",
+                    node.transmit_power());
+          it.printf(0, 12, id(small), "TX %u", (unsigned) node.frames_sent());
+          it.printf(127, 12, id(small), TextAlign::TOP_RIGHT, "%.1f %s", node.last_frequency() / 1e6,
+                    ago(node.last_transmit_at()).c_str());
+          it.printf(0, 22, id(small), " %uB %ums", node.last_size(), (unsigned) node.last_airtime());
+          it.printf(127, 22, id(small), TextAlign::TOP_RIGHT, "fail %u", (unsigned) node.send_failures());
+          it.printf(0, 32, id(small), "RX %u", (unsigned) node.frames_heard());
+          it.printf(127, 32, id(small), TextAlign::TOP_RIGHT, "%s", ago(node.last_heard_at()).c_str());
+          if (node.last_heard_at() != 0) {
+            it.printf(0, 42, id(small), " %.0fdBm", node.last_rssi());
+            it.printf(127, 42, id(small), TextAlign::TOP_RIGHT, "SNR %.1f", node.last_snr());
+          }
+          switch (node.link_test()) {
+            case radioha_lorawan::Node::LINK_WAITING: it.print(0, 52, id(small), "Link test..."); break;
+            case radioha_lorawan::Node::LINK_NO_ANSWER: it.print(0, 52, id(small), "Link: no answer"); break;
+            case radioha_lorawan::Node::LINK_ANSWERED:
+              it.printf(0, 52, id(small), "Link %udB, %u gw", node.link_margin(), node.link_gateways());
+              break;
+            default: it.print(0, 52, id(small), "Hold PRG: link test");
+          }
+      # Network: Wi-Fi, address, Home Assistant
+      - id: network_page
+        lambda: |-
+          it.filled_rectangle(0, 0, 128, 12);
+          it.print(2, 0, id(small), COLOR_OFF, "NETWORK");
+          const bool wifi = wifi::global_wifi_component->is_connected();
+          it.printf(126, 0, id(small), COLOR_OFF, TextAlign::TOP_RIGHT, "%s", wifi ? "Wi-Fi" : "no Wi-Fi");
+          it.printf(0, 12, id(small), "IP %s", wifi ? id(ip_address).state.c_str() : "-");
+          it.printf(0, 22, id(small), "Level %.0f dBm", id(wifi_level).state);
+          it.printf(0, 32, id(small), "API %s", api::global_api_server->is_connected() ? "connected" : "no client");
+          const std::string mac = get_mac_address();
+          it.printf(0, 42, id(small), "MAC %s", mac.c_str());
+          it.printf(0, 52, id(small), "Up count %u", (unsigned) id(radioha_node).up_counter());
+      # Board: chips, memory, battery, why it last restarted
+      - id: board_page
+        lambda: |-
+          static const char *const REASONS[] = {"unknown", "power on", "ext pin", "software", "crash", "int wdt",
+                                                "task wdt", "watchdog", "deep sleep", "brownout", "sdio", "usb"};
+          const unsigned reason = esp_reset_reason();
+          const uint32_t s = millis() / 1000;
+          it.filled_rectangle(0, 0, 128, 12);
+          it.print(2, 0, id(small), COLOR_OFF, "BOARD");
+          it.printf(126, 0, id(small), COLOR_OFF, TextAlign::TOP_RIGHT, "%ud %02u:%02u", (unsigned) (s / 86400),
+                    (unsigned) (s / 3600 % 24), (unsigned) (s / 60 % 60));
+          it.printf(0, 12, id(small), "%s", id(radioha_node).radio_chip());
+          it.printf(0, 22, id(small), "Batt %.2fV  %.0f°C", id(battery_voltage).state, id(chip_temperature).state);
+          it.printf(0, 32, id(small), "Heap %uk", (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+          it.printf(127, 32, id(small), TextAlign::TOP_RIGHT, "PS %uk",
+                    (unsigned) (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+          it.printf(0, 42, id(small), "Start: %s", reason < 12 ? REASONS[reason] : "other");
+          it.printf(0, 52, id(small), "ESPHome " ESPHOME_VERSION);
+
+# The 8-pin GNSS socket (an L76K or similar module; not part of the board). Uncomment to use it:
+# Its supply is switched on by pulling GPIO34 low; do that in on_boot, next to GPIO36.
+# uart:
+#   tx_pin: GPIO38
+#   rx_pin: GPIO39
+#   baud_rate: 9600
+# gps:
+#   latitude: {name: Latitude}
+#   longitude: {name: Longitude}
+#   satellites: {name: Satellites}

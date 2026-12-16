@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.cmac import CMAC
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from . import battery, lorawan_codec, lorawan_configuration, lorawan_ota, lorawan_sensecap, makerfabs, places
+from . import battery, lorawan_codec, lorawan_configuration, lorawan_esphome, lorawan_ota, lorawan_sensecap, makerfabs, places
 from .lorawan import LINK_RATE, Reception
 from .lorawan_dragino import DRAGINO_CATALOG, DRAGINO_DECODER_REVISION
 from .lorawan_milesight import MILESIGHT_CATALOG, MILESIGHT_CODEC_REVISION, MILESIGHT_TTN_CATALOG
@@ -37,6 +37,9 @@ _DEMOD_SNR = {"SF10BW125": -15, "SF9BW125": -12.5, "SF8BW125": -10, "SF7BW125": 
 # Uplink MAC command payload sizes in LoRaWAN 1.0.3.
 _MAC_LENGTH = {0x02: 0, 0x03: 1, 0x04: 0, 0x05: 1, 0x06: 2, 0x07: 1, 0x08: 0, 0x09: 0, 0x0A: 1, 0x0D: 0}
 _ADR_MAX_DR = 3          # SF7BW125
+_WIDE_DR = 4             # SF8BW500: half the time on air of DR3, on the one 500 kHz channel of each sub-band
+_WIDE_STEP_DB = 4        # what DR4 costs: 6 dB more noise in the wider channel, 2.5 dB less signal-to-noise needed
+_WIDE_RETRY_S = 86400    # after DR4 did not work for a device, how long before it is tried again
 _ADR_HISTORY = 20        # uplinks remembered
 _ADR_MIN_SAMPLES = 10    # uplinks heard before the first change
 _ADR_MIN_SAMPLES_DR0 = 2 # at DR0 a device can send only 11 bytes, often too few for its readings: act sooner
@@ -66,6 +69,7 @@ OPEN_KEY = bytes(16)
 # X25519 public key; the answer is 0x02, the server's public key and a 4-byte check. Both sides then hold the same
 # private key, which never travels, and the device joins again with it. The open key is refused from then on.
 KEY_PORT = 203
+_LIST_ASK_GAP_S = 120      # between two requests for a node's sensor list
 TROUBLE_PORT = 205         # a RadioHA node tells what went wrong, once it hears RadioHA again
 _RECENT = 128              # uplink counters remembered for each session, with the gateway that heard each best
 _RESTARTED = "The device restarted after a reset or a loss of power"
@@ -297,6 +301,8 @@ def _mac_answers(reception: Reception, session: dict, counter: int, received_at:
     if adr_status and (pending := adr.pop("pending", None)) is not None:
         # The device answers every LinkADRReq of the block; all three bits must be set in each.
         if all(status == 7 for status in adr_status):
+            if pending["dr"] != adr.get("dr") and _WIDE_DR in (pending["dr"], adr.get("dr")):
+                adr["snr"], adr["snr2"] = [], []                  # a 500 kHz channel reads 6 dB lower: measure afresh
             adr["dr"] = pending["dr"]
             if "power" in pending and pending["power"] != adr.get("power", 0):
                 adr["power"] = pending["power"]
@@ -305,6 +311,8 @@ def _mac_answers(reception: Reception, session: dict, counter: int, received_at:
                 adr["snr"], adr["snr2"] = [], []
         elif pending.get("what") == "power":
             adr["power_refused"] = True
+        elif pending["dr"] == _WIDE_DR:
+            adr["wide_failed"] = received_at                      # it does not do the 500 kHz rate: the rest goes on
         else:
             adr["refused"] = True
     return b"".join(answers.values())
@@ -369,17 +377,18 @@ def _link_adr(dr: int, power: int, sub_band) -> bytes:
 
 
 def _adr_request(reception: Reception, session: dict, sub_band, power: dict | None = None,
-                 second_snr: float | None = None) -> bytes:
+                 second_snr: float | None = None, wide: bool = False, at: float = 0) -> bytes:
     """LinkADRReq commands that raise the device's data rate when its signal has room to spare, and after that
     set its transmit power as the device's power settings ask.
 
-    The data rate is only raised (to DR3 at most, the fastest 125 kHz rate in US915); a device lowers it again by
+    The data rate is only raised: to DR3, the fastest 125 kHz rate in US915, and on to DR4 (SF8 at 500 kHz) when wide
+    says a gateway is known to hear that channel and the signal keeps its reserve there. A device lowers it again by
     itself if it stops hearing answers, after first going back to full power. Transmit power stays at the regional
     default unless the device's settings say otherwise. second_snr is the second-best gateway's reading.
     """
     frame = reception.payload
     current = _UPLINK_DR.get(reception.data_rate)
-    if not frame[5] & 0x80 or current is None or current > _ADR_MAX_DR or reception.snr is None:
+    if not frame[5] & 0x80 or current is None or current > _WIDE_DR or reception.snr is None:
         return b""
     adr = session.setdefault("adr", {})
     history = adr.setdefault("snr", [])
@@ -395,6 +404,8 @@ def _adr_request(reception: Reception, session: dict, sub_band, power: dict | No
     if (pending is None or pending.get("what") == "power") and current < adr.get("dr", 0):
         # The device went slower by itself: it stopped hearing answers. Measure afresh before raising it again.
         pending = adr.pop("pending", None) and None               # a power request it never heard is void
+        if adr.get("dr") == _WIDE_DR:
+            adr["wide_failed"] = at
         adr["dr"] = current
         adr["lowered"] = adr.get("lowered", 0) + 1
         adr["lowered_dr"] = current
@@ -410,6 +421,11 @@ def _adr_request(reception: Reception, session: dict, sub_band, power: dict | No
             pending["waited"] += 1
             if pending["waited"] < 3:
                 return b""
+            if not only_power and pending["dr"] == _WIDE_DR:
+                # Still heard at the old rate: it never took DR4 up, or tried it and nothing heard it there.
+                del adr["pending"]
+                adr["wide_failed"] = at
+                return b""
             if pending["tries"] >= 3:
                 del adr["pending"]
                 adr["power_refused" if only_power else "refused"] = True
@@ -422,11 +438,18 @@ def _adr_request(reception: Reception, session: dict, sub_band, power: dict | No
         # With a full history the best reading is used; with only a few, the worst, so one lucky packet decides nothing.
         basis = max(history) if len(history) >= _ADR_MIN_SAMPLES else min(history)
         margin = basis - _DEMOD_SNR[reception.data_rate] - _ADR_MARGIN_DB
-        target = min(_ADR_MAX_DR, current + int(margin // 3))
+        target = max(current, min(_ADR_MAX_DR, current + int(margin // 3)))
+    if (wide and current == _ADR_MAX_DR and len(history) >= _ADR_MIN_SAMPLES
+            and at - adr.get("wide_failed", -_WIDE_RETRY_S) >= _WIDE_RETRY_S):
+        # DR4 only when even the weakest recent report keeps the reserve there, so power need not go back up for it.
+        settings = power_settings(power)
+        reserve = max(_ADR_MARGIN_DB, settings["reserve"] if settings["mode"] == "auto" else 0)
+        if min(history[-_ADR_MIN_SAMPLES:]) - _DEMOD_SNR[reception.data_rate] - reserve >= _WIDE_STEP_DB:
+            target = _WIDE_DR
     if target > current:
         adr["pending"] = {"dr": target, "waited": 0, "tries": tries}
         return _link_adr(target, level, sub_band)
-    wanted, why = (_power_target(adr, power, reception.data_rate) if current == _ADR_MAX_DR else None) or (None, "")
+    wanted, why = (_power_target(adr, power, reception.data_rate) if current >= _ADR_MAX_DR else None) or (None, "")
     if wanted is None or wanted == level:
         if pending is not None and pending.get("what") == "power":
             del adr["pending"]                                    # no longer wanted
@@ -449,7 +472,7 @@ def _power_note(device: dict, at: float, text: str, dbm: int | None = None, was_
 
 
 def _rate_name(dr: int) -> str:
-    return f"DR{dr} (SF{10 - dr})" if 0 <= dr <= 3 else f"DR{dr}"
+    return f"DR{dr} (SF{10 - dr})" if 0 <= dr <= 3 else "DR4 (SF8, 500 kHz)" if dr == _WIDE_DR else f"DR{dr}"
 
 
 def _span(seconds: float) -> str:
@@ -471,19 +494,37 @@ def _event(device: dict, dev_eui: str, text: str, *, warn: bool = False, at: flo
     _LOGGER.log(logging.WARNING if warn else logging.INFO, "LoRaWAN device %s: %s", dev_eui, text)
 
 
+def _last_words(last: dict | None) -> str:
+    """What a session's last message asked for and whether RadioHA answered it, for the line about joining again."""
+    if not last:
+        return ""
+    asked = [text for flag, text in ((last.get("confirmed"), "asked for an acknowledgement"),
+                                     (last.get("wants_answer"), "asked for any answer to keep its data rate"),
+                                     (last.get("mac"), f"carried network commands {last.get('mac')}")) if flag]
+    return (f". Its last message {' and '.join(asked) if asked else 'asked for nothing'};"
+            f" RadioHA {'answered it' if last.get('answered') else 'sent no answer'}")
+
+
 def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
 def power_given_up(told: bytes, adr: dict) -> int | None:
-    """Forget a lowered transmit power when a node reports a missed check in this session; return the old power step.
+    """Correct the recorded transmit power when a node reports a missed check in this session; return the old step.
 
-    A missed check sends the node back to full power before it slows. When that alone was enough its data rate never
-    changes, so this report is the only sign: the signal is measured afresh and the power stepped down again.
+    A node that keeps missing answers goes back to full power before it slows. When that was enough its data rate
+    never changes, so this report is the only sign: the signal is then measured afresh and the power stepped down
+    again. Newer firmware ends the report with the power step it is at (it first asks once more as it was); older
+    firmware went to full power at the first miss.
     """
-    if len(told) < 20 or not told[3] or told[19] or not adr.get("power"):
+    if len(told) < 20 or not told[3] or told[19]:
         return None
-    before = adr.pop("power")
+    before, now = adr.get("power", 0), told[20] if len(told) > 20 else 0
+    if before == now:
+        return None
+    adr["power"] = now
+    if not now:
+        del adr["power"]
     if adr.get("pending", {}).get("what") == "power":
         del adr["pending"]
     for series in ("snr", "snr2"):
@@ -517,8 +558,10 @@ def trouble_texts(body: bytes, *, at: float, recent: list, gateway: str, started
     told = []
     if missed:
         told.append(f"{_plural(missed, 'check')} went unanswered")
-    if lora and missed and was != now and 1 <= was <= 3 and 1 <= now <= 3:
-        told.append(f"it {'slowed' if now < was else 'went'} from SF{10 - was} to SF{10 - now}")
+    if lora and missed and was != now and 1 <= was <= _WIDE_DR and 1 <= now <= _WIDE_DR:
+        rates = {_WIDE_DR: "SF8 at 500 kHz"}
+        told.append(f"it {'slowed' if now < was else 'went'} from {rates.get(was, f'SF{10 - was}')}"
+                    f" to {rates.get(now, f'SF{10 - now}')}")
     if rejoin:
         told.append(f"it joined again after {_plural(max(1, joins), 'request')}"
                     + (" because its key was dropped" if rejoin == 2 else ""))
@@ -613,6 +656,7 @@ class JoinManager:
         self._changed = changed
         self._data = state
         self._links: set[str] = set()      # gateways heard carrying LoRaWAN over another radio
+        self._wide_heard: dict[str, float] = {}   # gateways seen to hear the 500 kHz uplink channel, and when
         self._heard: dict[str, HeardJoin] = {}
         # One radio transmission as each gateway received it: payload -> [(gateway EUI, reception, arrival)].
         self._copies: dict[bytes, list[tuple[str, Reception, float]]] = {}
@@ -627,6 +671,8 @@ class JoinManager:
         self._lock = asyncio.Lock()
         self._closed = False
         self.updates = None                # firmware updates over the radio (lorawan_ota.Updates)
+        self.node_schema = None            # DevEUI -> fingerprint of the sensor list RadioHA holds for it, set by the hub
+        self._list_asked: dict[str, float] = {}   # nodes asked to send their sensor list again, and when
         self.gateway_info = None           # gateway key -> (name, when it was last heard from), set by the hub
         self._started = time.time()
 
@@ -1827,6 +1873,9 @@ class JoinManager:
                     return
                 repeat = counter == session["fcnt"]
                 at = observation["at"]
+                if reception.data_rate == "SF8BW500":
+                    for seen, _, _ in copies:
+                        self._wide_heard[self._key(seen)] = at
                 updating = self.updates is not None and self.updates.busy(dev_eui)
                 if not repeat:
                     if session.get("uplinks") and session["fcnt"] >= 0 and not updating and (missed := counter - session["fcnt"] - 1) > 0:
@@ -1845,6 +1894,8 @@ class JoinManager:
                     session["last_mic"] = payload[-4:].hex()
                     session["last_reception"] = observation
                     session["uplinks"] = session.get("uplinks", 0) + 1
+                    session["last_up"] = {"confirmed": payload[0] == 0x80, "wants_answer": bool(payload[5] & 0x40),
+                                          "mac": payload[8:8 + (payload[5] & 15)].hex(), "answered": False}
                 if stage == "offered":
                     old = device.get("active")
                     device["active"] = device.pop("offered")
@@ -1857,7 +1908,7 @@ class JoinManager:
                         last = old.get("last_reception", {}).get("at")
                         quiet = f", last heard {_span(at - last)} before" if last else ""
                         _event(device, dev_eui, f"Joined again{rate}: the device gave up its session after "
-                               f"{old.get('uplinks', 0)} messages{quiet}", warn=True, at=at)
+                               f"{old.get('uplinks', 0)} messages{quiet}{_last_words(old.get('last_up'))}", warn=True, at=at)
                 report = _application_payload(payload, session, counter)
                 profile_key = device.get("profile")
                 profile = PROFILES.get(profile_key)
@@ -1921,14 +1972,23 @@ class JoinManager:
                 if not repeat and report is not None and report[0] == KEY_PORT:
                     if (answer := self._key_exchange(device, report[1])) is not None:
                         application, request_id, confirmed = (KEY_PORT, answer), None, False
+                if (not repeat and application is None and not updating and report is not None and self.node_schema is not None
+                        and lorawan_esphome.list_unknown(*report, self.node_schema(dev_eui))
+                        and not 0 <= at - self._list_asked.get(dev_eui, 0) < _LIST_ASK_GAP_S):
+                    # The node sends its sensor list only at a start, a change and once a day: ask for the one missed.
+                    application, request_id, confirmed = (lorawan_esphome.CATALOG_PORT, lorawan_esphome.LIST_REQUEST), None, False
+                    self._list_asked[dev_eui] = at
+                    _LOGGER.info("Asking %s for its sensor list: its report does not match the one RadioHA holds", dev_eui)
                 if not repeat and report is not None and report[0] == TROUBLE_PORT and len(report[1]) >= 20:
                     told = report[1]
                     where = device.get("previous", {}) if told[19] else session
                     lines = trouble_texts(told, at=at, recent=where.get("recent", []), gateway=self._key(eui),
                                           started=self._started, gateway_info=self.gateway_info)
                     if (before := power_given_up(told, session.get("adr", {}))) is not None:
-                        _power_note(device, at, "The device went back to full power by itself after missing answers",
-                                    30, 30 - 2 * before, warn=True)
+                        index = session["adr"].get("power", 0)
+                        _power_note(device, at, "The device went back to full power by itself after missing answers" if not index
+                                    else f"The device says it sends at a limit of {30 - 2 * index} dBm",
+                                    30 - 2 * index, 30 - 2 * before, warn=True)
                     if told[2]:
                         # The node says why it restarted: that replaces RadioHA's own guess from the counter.
                         device["events"] = [event for event in device.get("events", [])
@@ -1955,8 +2015,12 @@ class JoinManager:
                         options += b"\x06"
                         session["status_asked"] = observation["at"]
                     heard_snr = sorted((copy.snr for _, copy, _ in copies if copy.snr is not None), reverse=True)
+                    # DR4 for a RadioHA node, which finds its own way back when nothing hears it there; for any other
+                    # device only once its best gateway has been seen to hear the 500 kHz channel.
+                    own = device.get("key_origin") == "exchange" or device.get("root_key") == OPEN_KEY.hex()
                     rate_change = _adr_request(reception, session, self._network_bands(), device.get("tx_power"),
-                                               heard_snr[1] if len(heard_snr) > 1 else None)
+                                               heard_snr[1] if len(heard_snr) > 1 else None,
+                                               wide=own or self._key(eui) in self._wide_heard, at=observation["at"])
                     room = lorawan_codec.MAX_DOWNLINK - (len(application[1]) if application else 0)
                     if rate_change and len(options) + len(rate_change) <= min(15, room):
                         options += rate_change
@@ -1971,6 +2035,7 @@ class JoinManager:
                                                   confirmed=confirmed and application is not None, adr=uses_adr)
                         session["next_down_counter"] = down_counter + 1
                         self._downlinks.add(dev_eui)
+                        session.setdefault("last_up", {})["answered"] = True
                 if not repeat or downlink is not None:
                     now_adr = session.get("adr", {})
                     if now_adr.get("lowered", 0) > was.get("lowered", 0):

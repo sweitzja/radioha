@@ -1,0 +1,86 @@
+# Heltec WiFi LoRa 32 V4: the shortest useful RadioHA node, to build your own on. No screen; it reports the battery and
+# the chip temperature over LoRaWAN, and any sensor you add under "sensor:" is sent along by itself.
+# The version with the debugging screen is radioha-heltec-v4.yaml. Board notes: README.md in this folder.
+# Never send without the LoRa antenna attached: the amplifier can be damaged.
+substitutions:
+  node_name: radioha-heltec-v4-basic
+  node_title: Heltec V4 basic
+  tx_power: "17"          # dBm at the antenna connector, amplifier included; the board can do 28
+
+esphome:
+  name: ${node_name}
+  friendly_name: ${node_title}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+# For logs and updates only: the readings travel over LoRa, with or without it.
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret radioha_heltec_api_key
+
+ota:
+  - platform: esphome
+    password: !secret radioha_heltec_ota_password
+
+external_components:
+  - source: github://sweitzja/radioha@main
+    components: [radioha_lorawan]
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO10
+  miso_pin: GPIO11
+
+radioha_lorawan:
+  lora:
+    type: sx1262
+    cs_pin: GPIO8
+    rst_pin: GPIO12
+    busy_pin: GPIO13
+    tcxo_voltage: 1.8V
+    front_end: heltec_v4
+    tx_power: ${tx_power}
+  # app_key: !secret radioha_lorawan_app_key   # leave out to start on the open key and get a private key over the air
+  update_interval: 5min
+  adaptive_data_rate: true
+  sub_band: 2              # US915 channels 8 to 15; must match your gateway
+
+# Connects the battery to its measuring pin.
+switch:
+  - platform: gpio
+    id: battery_sense
+    internal: true
+    pin: GPIO37
+    restore_mode: ALWAYS_ON
+
+sensor:
+  - platform: adc
+    name: Battery voltage
+    pin: GPIO1
+    attenuation: 2.5db
+    device_class: voltage
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 60s
+    samples: 8
+    filters:
+      - multiply: 5.12     # 390k over 100k, with the correction Meshtastic uses for this board
+  - platform: internal_temperature
+    name: Chip temperature
+    update_interval: 60s
+  # Add your own sensors here.

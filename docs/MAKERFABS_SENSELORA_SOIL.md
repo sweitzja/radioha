@@ -207,9 +207,9 @@ That suggests somewhere around 150 µA asleep, with the regulator the largest pa
 
 - **Sensors:** Soil moisture (%), Battery (%), Battery voltage (V), and as diagnostics Soil probe raw and Report
   interval (s). RadioHA adds radio signal, link margin, last seen and the longest interval the node announced.
-- **Report interval:** chosen at every wake from the battery voltage: 60 s at 4.05 V or more (full, or on charge in
-  the sun), 120 s from 3.90 V, 300 s from 3.75 V, 900 s from 3.55 V, 3600 s below. So it reports every minute by
-  day and backs off by itself as the battery sags overnight. All nine numbers are substitutions at the top of the
+- **Report interval:** chosen at every wake from the battery voltage: 900 s at 3.75 V or more, 1800 s from 3.55 V,
+  3600 s below. It used to report every 60 s on a full battery; a day without sun at that pace cost 40 to 50 mV,
+  and soil moisture does not change that fast. All nine numbers are still substitutions at the top of the
   YAML. RadioHA is told the longest one (`longest_interval`), so readings are not marked stale while it is slow.
   On a 3.3 V bench supply the battery reads about 3.2 V, which is the slowest tier.
 - **Soil %:** a straight line between a dry and a wet raw reading, kept in flash. Defaults are 840 (measured in air

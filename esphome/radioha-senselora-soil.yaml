@@ -5,12 +5,13 @@
 # agrees a private key over the air, kept in flash. Set app_key (32 hex digits) to type a key in RadioHA instead.
 # Flash through the six-pad header with a USB serial adapter; there is no Wi-Fi in this configuration.
 substitutions:
-  # How often it reports, chosen at every wake from the battery voltage (seconds). A battery on charge in the sun
-  # sits above full_volts, so the node reports fast by day and backs off by itself as the battery sags at night.
-  report_full: "60"       # at or above full_volts
-  report_good: "120"      # at or above good_volts
-  report_normal: "300"    # at or above normal_volts
-  report_low: "900"       # at or above low_volts
+  # How often it reports, chosen at every wake from the battery voltage (seconds). Soil moisture changes slowly, so
+  # a quarter of an hour is the fastest; a sagging battery stretches it. A day without sun at one report a minute
+  # took the battery down 40 to 50 mV.
+  report_full: "900"      # at or above full_volts
+  report_good: "900"      # at or above good_volts
+  report_normal: "900"    # at or above normal_volts
+  report_low: "1800"      # at or above low_volts
   report_saving: "3600"   # below low_volts; also what RadioHA is told to expect at most
   full_volts: "4.05"
   good_volts: "3.90"
@@ -64,13 +65,14 @@ radioha_lorawan:
     cs_pin: GPIO4
     rst_pin: GPIO5
     power_pin: GPIO21   # switches the LoRa module's supply
-    tx_power: 17
+    tx_power: 14        # the most this board gains from: 17 measured no stronger at the gateway
   # app_key: !secret radioha_lorawan_app_key   # leave out to start on the open key and get a private key over the air
   update_interval: ${report_full}s
   longest_interval: ${report_saving}s
   link_check_interval: 30min
   # RadioHA picks the data rate: the node joins at SF9 (longest reach), is raised when its signal has room, and
   # slows down by itself when answers stop. Set false to stay at data_rate (3 = SF7, 2 = SF8, 1 = SF9).
+  # With room to spare RadioHA also uses SF8 at 500 kHz, which halves the time on air.
   adaptive_data_rate: true
   data_rate: 3
   sub_band: 2
@@ -202,6 +204,8 @@ sensor:
             id(radioha_node).set_update_interval(every * 1000);   // link checks are counted against this
             id(report_interval).publish_state(every);
           }
+          // One reading per wake, taken in its first second: a later one sags under the load and reads 10 to 15 mV low.
+          id(battery_voltage).stop_poller();
 
 binary_sensor:
   - platform: gpio

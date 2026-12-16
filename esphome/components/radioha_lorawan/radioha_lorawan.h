@@ -11,7 +11,7 @@
 
 namespace esphome::radioha_lorawan {
 
-class Sx1276;
+class LoraRadio;
 
 /// Runs before everything else: a firmware received over the radio that keeps restarting without ever reaching
 /// RadioHA is given up after a few starts, and the firmware before it is started again.
@@ -24,8 +24,8 @@ class UpdateGuard : public Component {
 class PacketTrigger : public Trigger<std::vector<uint8_t>> {};
 class MessageTrigger : public Trigger<uint8_t, std::vector<uint8_t>> {};
 
-/// LoRaWAN 1.0.x device (OTAA, unconfirmed uplinks, downlinks answered). With set_radio() it drives an SX1276
-/// itself on the US915 channels with both Class A receive windows. Without, the radio is left to the YAML:
+/// LoRaWAN 1.0.x device (OTAA, unconfirmed uplinks, downlinks answered). With set_radio() it drives a LoRa
+/// chip itself on the US915 channels with both Class A receive windows. Without, the radio is left to the YAML:
 /// on_packet hands over each frame to send, receive() takes each frame heard.
 class Node : public Component {
  public:
@@ -44,7 +44,7 @@ class Node : public Component {
   void set_link_check_interval(uint32_t ms) { this->link_check_interval_ = ms; }
   void set_fragment_spacing(uint32_t ms) { this->fragment_spacing_ = ms; }
   void set_packet_trigger(PacketTrigger *trigger) { this->packet_trigger_ = trigger; }
-  void set_radio(Sx1276 *radio) { this->radio_ = radio; }
+  void set_radio(LoraRadio *radio) { this->radio_ = radio; }
   /// US915 uplink data rate 1 to 3 (SF9 to SF7 at 125 kHz), and the size of the pieces that fit in it.
   void set_data_rate(uint8_t rate) {
     this->data_rate_ = rate;
@@ -57,6 +57,20 @@ class Node : public Component {
   /// Signal of the last frame heard from a gateway over the LoRa radio.
   float last_rssi() const { return this->last_rssi_; }
   float last_snr() const { return this->last_snr_; }
+  /// For a screen: what the radio is and has been doing. Times are millis(), 0 = not yet.
+  const char *radio_chip() const;
+  bool radio_listening() const { return this->radio_state_ != RADIO_IDLE; }
+  int transmit_power() const { return this->power_dbm_(this->power_index_); }
+  uint32_t last_frequency() const { return this->last_frequency_; }
+  uint32_t last_airtime() const { return this->last_airtime_; }
+  uint16_t last_size() const { return this->last_size_; }
+  uint32_t last_transmit_at() const { return this->radio_sent_; }
+  uint32_t last_heard_at() const { return this->last_heard_; }
+  uint32_t frames_sent() const { return this->frames_sent_; }
+  uint32_t frames_heard() const { return this->frames_heard_; }
+  uint32_t send_failures() const { return this->send_failures_; }
+  uint32_t up_counter() const { return this->up_counter_; }
+  int64_t down_counter() const { return this->down_counter_; }
   void heard(const uint8_t *data, size_t size, float rssi, float snr);
   void set_message_trigger(MessageTrigger *trigger) { this->message_trigger_ = trigger; }
   void receive(const uint8_t *data, size_t size);
@@ -122,7 +136,7 @@ class Node : public Component {
 
   enum RadioState : uint8_t { RADIO_IDLE, RADIO_RX1, RADIO_RX2, RADIO_BURST };
   PacketTrigger *packet_trigger_{};
-  Sx1276 *radio_{};
+  LoraRadio *radio_{};
   uint32_t radio_sent_{};
   uint32_t radio_delay_{};
   size_t chunk_size_{180};              // fits one ESP-NOW frame with the LoRaWAN header and MAC answers
@@ -133,7 +147,15 @@ class Node : public Component {
   uint8_t data_rate_{3};
   bool adaptive_{false};
   uint8_t power_index_{};               // LoRaWAN TXPower: each step is 2 dB below the 30 dBm ceiling
-  uint8_t max_power_{17};               // dBm, as configured
+  int8_t max_power_{17};                // dBm, as configured
+  uint32_t last_frequency_{};
+  uint32_t last_airtime_{};
+  uint32_t last_heard_{};
+  uint32_t frames_sent_{};
+  uint32_t frames_heard_{};
+  uint32_t send_failures_{};
+  uint16_t last_size_{};
+  int power_dbm_(uint8_t power_index) const;
   void use_rate_(uint8_t rate, uint8_t power_index);
   void adr_request_(uint8_t count, uint8_t rate, uint8_t power_index);
   void back_off_(uint32_t now);
