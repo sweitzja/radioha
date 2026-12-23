@@ -81,6 +81,8 @@ class Tracker:
         self.pico_groups: dict[str, dict[str, dict]] = {}          # Pico key -> member key -> group assignment
         # Set by the Home Assistant side: is this 4-byte radio ID a shade? (Bridge commands look the same for dimmers.)
         self.is_shade: Callable[[str], bool] = lambda target: False
+        # Also set there: the device key for a dimmer, switch or fan control with this radio ID, or None if unknown.
+        self.light_key: Callable[[str], str | None] = lambda target: None
         # callbacks, set by the Home Assistant side
         self.on_new_device: Callable[[dict], None] = lambda d: None              # also when a device gains a capability
         self.on_device_event: Callable[[dict, dict], None] = lambda d, p: None   # first copy of a logical event
@@ -180,20 +182,33 @@ class Tracker:
             dev, new = self._device("lutron:" + info["device"], kind, now)
         elif kind == "level_report":
             dev, new = self._device(f"lutron_net:{info['network']}:{info['addr']}", "light", now)
-        elif kind == "set_level" and self.is_shade(info["target"]):
-            # The bridge names the shade it is moving. The packet comes from the bridge, so it says where the shade
-            # was told to go but nothing about how well the shade itself is heard (relayed = None: no signal entry).
-            dev, new = self._device("lutron:" + info["target"], KIND_SHADE, now)
+        elif kind == "set_level":
+            # The bridge names the device it is setting. The packet comes from the bridge, so it says where the device
+            # was told to go but nothing about how well the device itself is heard (relayed = None: no signal entry).
+            target = info["target"]
+            if self.is_shade(target):
+                key, is_shade = "lutron:" + target, True
+            elif (key := self.light_key(target)) is not None:
+                is_shade = False
+            else:
+                return None
+            dev, new = self._device(key, KIND_SHADE if is_shade else "light", now)
             self._shade_command = (dev["key"], now, info["reply_level"])
 
             def apply_command() -> bool:
                 st = dev["state"]
-                fresh = "position_pct" not in st
-                st.update(position_pct=info["level_pct"], at=now, confirmed=False)
-                return fresh
+                if is_shade:
+                    fresh = "position_pct" not in st
+                    st.update(position_pct=info["level_pct"], at=now, confirmed=False)
+                    return fresh
+                level = round(info["level_pct"])
+                st.update(level_pct=level, at=now, confirmed=False)
+                if 0 < level < 100:
+                    st["dimmable"] = True
+                return False
             return dev, new, None, (dev["key"], data[0], bytes(data[3:])), DEDUP_EVENT_S, apply_command
         elif kind == "reply" and self._shade_command is not None:
-            # A short reply carries no ID. It belongs to the shade just commanded if it follows closely and repeats
+            # A short reply carries no ID. It belongs to the device just commanded if it follows closely and repeats
             # the commanded level.
             key, sent, expected = self._shade_command
             dev = self.devices.get(key)
@@ -229,6 +244,8 @@ class Tracker:
                 st.update(button=button, action=info["action"], at=now)
             elif kind == "level_report":
                 st.update(level_pct=info["level_pct"], at=now)
+                st.pop("confirmed", None)         # the device's own report, not a bridge command awaiting a reply
+                st.pop("confirmed_at", None)
                 if 0 < info["level_pct"] < 100:
                     st["dimmable"] = True
             return False

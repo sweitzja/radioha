@@ -72,6 +72,37 @@ class CasetaShadeTest(unittest.TestCase):
         self.assertIsNone(self.feed(100.0, command(DIMMER, "40 65"))["device"])
         self.assertEqual(self.tracker.devices, {})
 
+    def test_command_to_a_known_dimmer_tracks_it_by_its_radio_id(self):
+        self.tracker.light_key = lambda target: "lutron:" + target if target == DIMMER else None
+        self.feed(100.00, command(DIMMER, "5e 00"))
+        self.feed(100.01, command(DIMMER, "5e 00", slot="02", flags="ab"))    # relayed copy: same event
+        dev = self.tracker.devices["lutron:" + DIMMER]
+        self.assertEqual(dev["kind"], "light")
+        self.assertEqual(dev["state"], {"level_pct": 37, "at": 100.0, "confirmed": False, "dimmable": True})
+        self.assertEqual((dev["events"], dev["signal"]), (1, {}))             # the bridge's signal is not the dimmer's
+
+        rec = self.feed(100.6, "05 12 5e", rssi=-71)
+        self.assertEqual(rec["device"], "lutron:" + DIMMER)
+        self.assertTrue(dev["state"]["confirmed"])
+        self.assertEqual(dev["signal"]["gw"]["rssi"], -71)
+
+        self.feed(200.0, command(DIMMER, "00 00"))
+        self.assertEqual((dev["state"]["level_pct"], dev["state"]["confirmed"]), (0, False))
+        self.assertIsNone(self.feed(100.0, command(WEST[:-1] + "0", "5e 00"))["device"])   # not a known device
+
+    def test_command_to_a_dimmer_known_by_network_address_updates_that_device(self):
+        known = "lutron_net:7fa9:0b"
+        self.tracker.light_key = lambda target: known
+        self.feed(90.0, "81 00 80 7f a9 0b 00 04 00 1b 01 fe 00 00 00 00 00 00 00 00 00 00")   # its own report: 100%
+        self.feed(100.0, command(DIMMER, "5e 00"))
+        self.feed(100.6, "05 12 5e")
+        dev = self.tracker.devices[known]
+        self.assertEqual(list(self.tracker.devices), [known])
+        self.assertEqual((dev["state"]["level_pct"], dev["state"]["confirmed"]), (37, True))
+        self.feed(110.0, "81 00 80 7f a9 0b 00 04 00 1b 01 00 00 00 00 00 00 00 00 00 00 00")  # switched off at the wall
+        self.assertEqual(dev["state"]["level_pct"], 0)
+        self.assertNotIn("confirmed", dev["state"])
+
     def test_room_ids_come_from_bridge_assignments_for_shades_remotes_and_dimmers(self):
         rooms = [{"href": "/area/1", "Name": "root", "IsLeaf": False},
                  {"href": "/area/21", "Name": "Guest Bedroom"}]

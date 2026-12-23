@@ -173,7 +173,25 @@ Repeater: at least one (user); weak relayed copies at level 20–35 (likely).
 - Second Caseta bridge: has no devices yet, so nothing to hear. Bridge hardware can use other channels (research, FCC tests).
 - Flags byte meaning; counter bit 0x80; raise/lower last byte; what selects reply type 05/06/07; network addr for most devices.
 - Whether a device accepts a forged packet: not tested, would need transmitting.
-- Non-dimmer devices (switch, fan, plug-in dimmer), scenes, 53-byte pairing traffic: not captured.
+- Non-dimmer devices (switch, fan), scenes, 53-byte pairing traffic: not captured. Plug-in dimmer: bridge commands and
+  replies seen 2026-12-22 (below); its own level report after a button press not yet.
+
+## Dimmers commanded by the bridge, 2026-12-22 (plug-in dimmer PD-3PCL, gateway)
+- **A dimmer is addressed by its factory ID too — confirmed on one plug-in dimmer.** Setting Kitchen Holiday Tree
+  (`0347cfcf`, HA serial 55037903) from Home Assistant put the ordinary bridge set-level packet on the air with that ID in
+  bytes 9–12, the same as for a shade.
+- **A bridge command produces no level report.** Stepping the dimmer 37 % → off → 37 % → 79 % from HA gave no `00 04 00 1b 01`
+  report on any network address. Reports under a network address are only sent for changes made at the device or by a Pico
+  (likely; the wall-button case was not retested on this dimmer).
+- **Short replies follow at once.** Replies carrying the commanded level arrived within about 10 ms of the first command copy
+  and kept coming through the train (128 replies for 4 commands), at −66 dBm on the gateway. They are attributed to the
+  dimmer because they repeat its commanded level within 3 s; a reply has no ID of its own.
+- RadioHA now makes a `light` device from these commands for any ID the Lutron integration lists with a light, switch or
+  fan entity (`Tracker.light_key`, `Hub._lutron_light_key`). It is linked to the Lutron device by ID, so no naming is
+  needed. A light already known by its network address and named after its Lutron device keeps that record and gets the
+  command there. An unnamed network-address record and the ID record of the same dimmer stay separate: nothing on the air
+  ties the two together.
+- A new Caseta device only appears in Home Assistant after the Lutron Caseta integration is reloaded.
 
 ## Office tilt blinds moved one at a time from HA, 2026-12-05 22:19 (SDR, 149 packets)
 Capture: Wireless Tag `captures/sdr_lutron/lutron_20261205_shades.jsonl`.

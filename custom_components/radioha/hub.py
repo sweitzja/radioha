@@ -162,6 +162,7 @@ class RadioHAHub:
             self._resolve(dev)
 
         self.tracker.is_shade = self._is_lutron_shade
+        self.tracker.light_key = self._lutron_light_key
         self.tracker.on_new_device = self._on_new_device
         self.tracker.on_device_event = self._on_device_event
         self.tracker.on_change = self._on_change
@@ -1041,6 +1042,23 @@ class RadioHAHub:
             self._shade_ids.add(target)
             return True
         return False
+
+    def _lutron_light_key(self, target: str) -> str | None:
+        """RadioHA's device key for the dimmer, switch or fan control with this 4-byte radio ID (hex), if the Lutron
+        integration has one. A light already known by its network address and matched to that device keeps its key."""
+        try:
+            entry = self._find_foreign_device(("lutron_caseta", int(target, 16)))
+        except ValueError:
+            return None
+        if entry is None:
+            return None
+        if not any(e.domain in ("light", "switch", "fan") and e.platform == "lutron_caseta"
+                   for e in er.async_entries_for_device(er.async_get(self.hass), entry.id)):
+            return None
+        for key, dev in self.tracker.devices.items():
+            if key.startswith("lutron_net:") and dev.get("ha_device_id") == entry.id:
+                return key
+        return f"lutron:{target}"
 
     def _find_lutron_by_name(self, name: str) -> dr.DeviceEntry | None:
         wanted = name.strip().casefold()
