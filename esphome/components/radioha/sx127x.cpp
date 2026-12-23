@@ -121,32 +121,41 @@ bool Sx127x::listen(const Tuning &tuning) {
     return false;
   }
   const bool low_band = tuning.hz < 525000000;
-  // The LoRa bit can only be changed while asleep.
-  this->op_base_ = low_band ? OP_LOW_BAND : 0;
-  this->write_(REG_OP_MODE, this->op_base_ | OP_SLEEP);
-  if (tuning.mode == MODE_LORA) {
-    this->op_base_ |= OP_LORA;
-  } else if (tuning.mode == MODE_OOK) {
-    this->op_base_ |= OP_OOK;
-  }
-  this->write_(REG_OP_MODE, this->op_base_ | OP_SLEEP);
   const double hz = tuning.hz * (1.0 + tuning.ppm / 1e6);
   const uint32_t steps = (uint32_t) llround(hz * 524288.0 / CRYSTAL);
+  // Out of reset the chip is in fsk standby. Calibrate the receiver for this band there (the only mode that can).
+  this->op_base_ = low_band ? OP_LOW_BAND : 0;
+  this->mode_(OP_SLEEP);
   this->write_(REG_FRF_MSB, steps >> 16);
   this->write_(REG_FRF_MSB + 1, steps >> 8);
   this->write_(REG_FRF_MSB + 2, steps);
-  if (tuning.mode != MODE_LORA) {
-    // Calibrate the receiver for this band (only possible in fsk/ook standby).
-    this->mode_(OP_STANDBY);
-    this->write_(REG_IMAGE_CAL, this->read_(REG_IMAGE_CAL) | 0x40);
-    const uint32_t started = millis();
-    while ((this->read_(REG_IMAGE_CAL) & 0x20) != 0 && millis() - started < 20) {
-      delayMicroseconds(200);
+  this->mode_(OP_STANDBY);
+  this->write_(REG_IMAGE_CAL, this->read_(REG_IMAGE_CAL) | 0x40);
+  const uint32_t started = millis();
+  while ((this->read_(REG_IMAGE_CAL) & 0x20) != 0 && millis() - started < 20) {
+    delayMicroseconds(200);
+  }
+  if (tuning.mode == MODE_LORA) {
+    // The LoRa bit is only taken while the chip is asleep, and it takes a moment to fall asleep: wait for that
+    // (mode_ does), or the bit is ignored and the chip stays in fsk with LoRa settings written over fsk registers.
+    this->mode_(OP_SLEEP);
+    this->op_base_ |= OP_LORA;
+    this->mode_(OP_SLEEP);
+    if ((this->read_(REG_OP_MODE) & OP_LORA) == 0) {
+      ESP_LOGE(TAG, "The chip did not switch to LoRa");
+      return false;
     }
-    this->listen_fsk_ook_(tuning);
-  } else {
+    this->write_(REG_FRF_MSB, steps >> 16);
+    this->write_(REG_FRF_MSB + 1, steps >> 8);
+    this->write_(REG_FRF_MSB + 2, steps);
     this->mode_(OP_STANDBY);
     this->listen_lora_(tuning);
+  } else {
+    if (tuning.mode == MODE_OOK) {
+      this->op_base_ |= OP_OOK;
+    }
+    this->mode_(OP_STANDBY);
+    this->listen_fsk_ook_(tuning);
   }
   for (size_t i = 0; i + 3 < tuning.regs.size(); i += 5) {
     const uint8_t reg = (uint8_t) strtoul(tuning.regs.substr(i, 2).c_str(), nullptr, 16);
@@ -227,7 +236,12 @@ void Sx127x::listen_lora_(const Tuning &tuning) {
   this->write_(REG_PREAMBLE_MSB + 1, tuning.preamble);
   this->write_(REG_LORA_PAYLOAD_LENGTH, 1);
   this->write_(REG_SYNC_WORD, tuning.sync);
-  this->write_(REG_DETECT_OPTIMIZE, sf == 6 ? 0xC5 : 0xC3);
+  // The chip maker's correction for spurious reception: automatic IF only at 500 kHz, a fixed one below.
+  this->write_(REG_DETECT_OPTIMIZE, (width == 9 ? 0x80 : 0x00) | (sf == 6 ? 0x45 : 0x43));
+  if (width != 9) {
+    this->write_(0x2F, 0x40);
+    this->write_(0x30, 0x00);
+  }
   this->write_(REG_DETECTION_THRESHOLD, sf == 6 ? 0x0C : 0x0A);
   this->write_(REG_INVERT_IQ, tuning.iq ? 0x67 : 0x27);
   this->write_(REG_INVERT_IQ_2, tuning.iq ? 0x19 : 0x1D);
@@ -247,7 +261,9 @@ bool Sx127x::read(Packet &packet) {
   if (!this->listening_ || this->tuning_.mode == MODE_OOK) {
     return false;
   }
-  if (this->dio0_pin_ != nullptr && !this->dio0_pin_->digital_read()) {
+  // The packet-ready pin saves a register read in fsk. In LoRa the chip is asked directly: one read each pass of the
+  // loop costs nothing, and on the XIAO and RFM95 gateway the pin never showed a received LoRa packet (2026-12-23).
+  if (this->tuning_.mode != MODE_LORA && this->dio0_pin_ != nullptr && !this->dio0_pin_->digital_read()) {
     return false;
   }
   if (this->tuning_.mode == MODE_LORA) {
