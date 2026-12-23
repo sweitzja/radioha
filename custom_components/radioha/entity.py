@@ -15,8 +15,9 @@ from .hub import RadioHAHub
 MODELS = {KIND_MOTION: "Occupancy sensor (Clear Connect Type A)", KIND_PICO: "Pico remote (Clear Connect Type A)",
           KIND_SHADE: "Shade (Clear Connect Type A)",
           "wt_climate": "Wireless Tag (temperature / humidity)", "wt_pir": "Wireless Tag (PIR motion)",
-          "wt_leak": "Quad Water-Leak Sensor", KIND_MAKERFABS_SOIL: "LoRa Soil Moisture Sensor V3"}
-MANUFACTURERS = {"makerfabs": "Makerfabs", "wirelesstag": "Cao Gadgets (WirelessTag)", "lutron_caseta": "Lutron"}
+          "wt_leak": "Quad Water-Leak Sensor", KIND_MAKERFABS_SOIL: "LoRa Soil Moisture Sensor V3",
+          "acurite_5n1": "5-in-1 weather station (Iris)"}
+MANUFACTURERS = {"makerfabs": "Makerfabs", "acurite": "AcuRite", "wirelesstag": "Cao Gadgets (WirelessTag)", "lutron_caseta": "Lutron"}
 
 
 class RadioHAEntity(Entity):

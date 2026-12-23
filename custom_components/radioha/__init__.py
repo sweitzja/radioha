@@ -19,7 +19,7 @@ from .hub import RadioHAHub, WIRELESSTAG_ROLES, WatchInUse
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.EVENT, Platform.DEVICE_TRACKER]
-PANEL_VERSION = "0.4.68"
+PANEL_VERSION = "0.4.71"
 _DATA_LORAWAN = "radioha_lorawan_config"
 _DATA_ESPHOME_RADIO = "radioha_esphome_radio_keys"
 _LORAWAN_SCHEMA = vol.Schema({

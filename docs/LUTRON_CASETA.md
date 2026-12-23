@@ -232,3 +232,111 @@ Capture: Wireless Tag `captures/sdr_lutron/lutron_20261205_shades.jsonl`.
   imports the Pico's assigned dimmer and switch zones alongside shade zones and records a **Group update** for each
   known member from the Pico packet itself. An identified bridge broadcast can also record the group update.
   Each member's linked Lutron entity supplies its current reported state.
+
+## Received on an SX1278 (LilyGO T3), 2026-12-22
+
+The LilyGO 433 MHz board ([`esphome/radioha-lilygo-433.yaml`](../esphome/radioha-lilygo-433.yaml)) receives Caseta
+when its Radio Protocol is set to `lutron_caseta`. One radio, one protocol: while it listens for Caseta it does not
+hear on/off-keyed sensors, and the other way round.
+
+| Setting | Value |
+|---|---|
+| Frequency | 433.6028 MHz |
+| Modulation | FSK, 62.5 kbps, deviation 41.26 kHz |
+| Receive filter | 100 kHz each side, and the same for the filter used while frequency correction settles (register 0x13; the ESPHome driver leaves it at 50 kHz) |
+| Start of reception | 2 preamble bytes detected, automatic gain and frequency correction |
+| Marker | `FC F7`: the last 16 on-air bits of `FA DE`. Normal polarity (a 1 is the upper frequency) |
+| Payload | 30 bytes fixed = 24 Lutron bytes at 10 bits each; framing and CRC checked in the firmware as on the CC1101 |
+| SPI clock | 1 MHz |
+
+What was measured, with a bridge command to one dimmer every 6 s:
+
+- 199 packets in 50 s in RadioHA: 88 heard by both gateways, 34 by the CC1101 only, 77 by the LilyGO only.
+- Of the 122 bridge set-level packets RadioHA saw, the CC1101 heard all and the LilyGO 88 (72 %).
+- All 77 short replies from the dimmer were heard by the LilyGO only. The two gateways are in different places; which
+  one is nearer that dimmer was not checked.
+- Level: CC1101 median -53 dBm, LilyGO median -56 dBm.
+- Packets heard by both merged into one record with both gateways' levels, as intended.
+
+What went wrong on the way, in order:
+
+1. **SPI clock.** At the driver's default 8 MHz the first bit of each byte read from the radio's buffer came back
+   wrong on this board. Every packet arrived aligned (all 24 stop bits right) and every packet failed its checksum.
+   Filter width (100 to 250 kHz) and tuning (-30 to +30 kHz) made no difference, which is what pointed away from the
+   radio. Comparing the bytes with the CC1101's copy of the same packets showed the wrong bits at bit 0, 8, 16, ...
+   of the buffer. `data_rate: 1MHz` fixed it. Single register reads were not visibly affected.
+2. **Reject logging that stops.** A log line limited to the first 40 rejects hid the real packets. It is now limited
+   per second.
+
+Not done: no test of how many packets it misses from far devices, no long run, no test with the radio left on
+Caseta. The 28 % of set-level packets it missed against the CC1101 is not explained; packets in a train are about
+10 ms apart and reception restarts after each 30-byte payload.
+
+### Generic gateway, later the same day
+
+The Caseta settings and the framing came out of the LilyGO firmware. The gateway now offers two signal types, `ook`
+and `fsk`, and knows no device. For Caseta RadioHA sets three entities on it, in this order:
+
+| Entity | Value |
+|---|---|
+| Radio Settings | `id=lutron_caseta bitrate=62500 deviation=41260 bandwidth=100000 marker=fcf7 bytes=30` |
+| Radio Protocol | `fsk` |
+| Radio Frequency | 433.6028 |
+
+The gateway forwards the 30 bytes after the marker as they are, with the `id` it was given. In RadioHA,
+[`fsk.py`](../custom_components/radioha/fsk.py) holds the profile and turns the bytes into a Lutron packet (10-bit
+serial bytes, the length rule, CRC-16 0xCA0F) before the Caseta decoder sees it. Two gateways that hear the same
+packet merge on that packet, not on the noise that follows a short one. Bytes with no valid packet are kept as a raw
+packet, at most one every 5 s for each gateway.
+
+Measured after the change, 40 s with a bridge command every 6 s: set-level 64 by both gateways and 30 by the CC1101
+only; short replies 81 by the LilyGO only and 1 by both; motion 4 and broadcast 15 by both; 4 raw payloads kept.
+The LilyGO heard 68 % of the set-level packets, the same as with the framing in its firmware (72 %).
+
+Not tested: the settings surviving a gateway restart, and a profile other than Caseta.
+
+### Why the two gateways heard different packets, 2026-12-22/23
+
+What is on the air for one bridge command to an outdoor dimmer (SDR at 1 MS/s, recording kept in
+`captures/lutron_timing/`): twelve frames 75 ms apart. In each frame the bridge sends the command (5.4 ms), a
+repeater sends the same command 12.6 ms later (5.2 ms, 16 dB stronger at the CC1101, a few kHz apart), and the dimmer
+answers in 25 ms slots with 2 ms replies that are weak here (7 dB over the SDR's noise). The first reply of a frame
+ends 0.2 ms before the repeater's copy starts.
+
+| Finding | Evidence |
+|---|---|
+| The LilyGO lost the repeater's copy because the radio holds a finished packet until it is read and ESPHome's loop reads it up to 16 ms late | Repeater copies 17 of 47 with the normal loop, 100 % with the loop running freely in fsk mode |
+| With the fast loop and the driver's receive setting, the weaker bridge command was lost instead | 11 of 36 and 17 of 48 with register 0x0D = 0x1E or 0x0E; 100 of 100 with 0x08 (gain free-running, no frequency correction). 0x18 and the level-triggered settings were in between |
+| A fixed 30-byte capture cannot take a 5-byte reply and the packet 0.2 ms behind it | A forwarded reply payload contained the next packet's preamble |
+| Final firmware | Bridge command 35 of 36, repeater copy 35 of 36, replies 0 |
+
+Not solved: **dimmer replies**. The first firmware heard about 20 a train, at the cost of the repeater copies; the
+final one hears none, and the CC1101 gateway hears almost none in either case (it does decode 5-byte packets, so
+this looks like sensitivity: its filter is 203 kHz against 100 kHz). Reading the packet byte by byte and cutting a
+reply at 7 bytes was built and abandoned: it never beat the simple version and the driver marked the radio failed
+during runtime changes. That firmware is kept in `captures/lutron_timing/` for reference.
+
+Caution on all of the numbers above: from about 23:20 the LilyGO's on/off-keyed bursts showed dropouts every 8.33 ms
+(120 Hz, mains-locked), with the earlier firmware as well, and the SDR beside it did not see them. The source was not
+found. It may have cost the weak replies and made the driver's default setting look worse than it is. While it lasts
+the AcuRite station decodes only now and then through this board.
+
+## One gateway hears commands, repeater copies and replies, 2026-12-23
+
+Measured with the LilyGO (SX1278) against the CC1101 gateway, ten commands to one dimmer in daylight: 245 of 245
+set-level packets the CC1101 heard were also heard by the LilyGO (bridge 41/41 and repeater 42/42 in the run where
+they were told apart), plus 342 dimmer replies that the CC1101 did not hear.
+
+What changed:
+
+- The gateway takes 64 bytes after the marker instead of 30 (8.2 ms on the air). A dimmer's reply ends 0.2 ms before
+  the repeater's copy starts, so a 30-byte capture begun on a reply was still running when the copy's marker went by,
+  and the copy was lost. With 64 bytes the copy is inside the same capture.
+- RadioHA (`fsk.py`, `lutron_messages`) looks for the marker at every bit of the capture, not only at the start, and
+  returns every packet whose checksum is right. The gateway still knows nothing about Lutron.
+- Gain automatic and free-running, frequency correction off (register 0x0D = 0x08), and the main loop without its
+  16 ms pause in fsk, as found the night before.
+
+The earlier conclusion that mains-locked noise at the board explained the losses was wrong for on/off keying (see
+ACURITE.md) and unproven for FSK. Not yet done: the CC1101 gateway still takes 30 bytes and hears almost no replies;
+the 64-byte capture has only been run in daylight.

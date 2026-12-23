@@ -52,6 +52,8 @@ def power_type(device: dict, lorawan_profile: str | None = None) -> str:
     protocol, kind = device.get("protocol"), device["kind"]
     if protocol == "makerfabs":
         return "aaa_2"
+    if protocol == "acurite":
+        return "battery"
     if protocol == "wirelesstag":
         if kind == "wt_hub":
             return "external"

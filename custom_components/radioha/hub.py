@@ -24,7 +24,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
-from . import airtime, battery, caseta_groups, esphome_radio, gateway_registry, ha_lorawan, lorawan, lorawan_esphome, lorawan_ota, makerfabs, spectrum, wifi_scan
+from . import acurite, airtime, battery, caseta_groups, esphome_radio, gateway_registry, ha_lorawan, lorawan, lorawan_esphome, lorawan_ota, makerfabs, ook, spectrum, wifi_scan
+from . import fsk
 from . import device_plugins
 from .lorawan_join import LINK_RATE, JoinManager, register_profiles
 from .lorawan_traffic import Traffic
@@ -36,14 +37,18 @@ from .tracker import Tracker, describe_packet, frame_decode, packet_view
 
 _LOGGER = logging.getLogger(__name__)
 WT_KINDS = ("wt_climate", "wt_pir", "wt_leak", "wt_tag")
-ENTITY_KINDS = (KIND_MOTION, KIND_PICO, KIND_SHADE, KIND_MAKERFABS_SOIL, KIND_LORAWAN, esphome_radio.PROTOCOL) + WT_KINDS
+OOK_UNMATCHED_S = 5
+ENTITY_KINDS = (KIND_MOTION, KIND_PICO, KIND_SHADE, KIND_MAKERFABS_SOIL, KIND_LORAWAN, esphome_radio.PROTOCOL,
+                acurite.KIND_5N1) + WT_KINDS
 KIND_LABEL = {KIND_MOTION: "Motion sensor", KIND_PICO: "Pico remote", "light": "Dimmer or switch",
               "dimmer": "Dimmer", "switch": "Switch", KIND_SHADE: "Shade", "device_unknown": "Unknown device",
               "wt_climate": "Temperature tag", "wt_pir": "Motion tag", "wt_leak": "Water leak sensor",
               "wt_hub": "Tag Manager", "wt_tag": "Tag", KIND_MAKERFABS_SOIL: "Soil moisture sensor",
-              KIND_LORAWAN: "LoRaWAN device", esphome_radio.PROTOCOL: "ESPHome node"}
+              KIND_LORAWAN: "LoRaWAN device", esphome_radio.PROTOCOL: "ESPHome node",
+              acurite.KIND_5N1: "Weather station"}
 # Configuration entities a RadioHA gateway exposes (ESPHome): field -> (domain, object id suffix)
 GATEWAY_ENTITIES = {"protocol": ("select", "radio_protocol"), "frequency": ("number", "radio_frequency"),
+                    "settings": ("text", "radio_settings"),
                     "sync": ("text", "wirelesstag_sync"), "correction": ("number", "crystal_correction"),
                     "auto": ("switch", "auto_crystal_correction"), "ack_slot": ("number", "wirelesstag_ack_slot"),
                     "makerfabs_ready": ("binary_sensor", "makerfabs_radio_ready"),
@@ -51,12 +56,13 @@ GATEWAY_ENTITIES = {"protocol": ("select", "radio_protocol"), "frequency": ("num
 WIRELESSTAG_ROLES = ("primary", "listener", "migration")
 PROTOCOLS = {"lorawan": {"label": "LoRaWAN"}, esphome_radio.PROTOCOL: {"label": "ESPHome sensors"},
              "makerfabs": {"label": "Makerfabs", "frequency": 915},
+             ook.PROTOCOL: {"label": "433 MHz sensors (AcuRite weather)", "frequency": 433.92},
              "lutron_caseta": {"label": "Lutron Caseta", "frequency": 433.6028},
              "wirelesstag": {"label": "WirelessTag", "frequency": 431.0125,
                              "networks": [{"label": "West (431.0125 MHz, sync 2a d1)", "frequency": 431.0125, "sync": "2a d1"},
                                           {"label": "Garage (437.092 MHz, sync 52 97)", "frequency": 437.092, "sync": "52 97"}]}}
 SYSTEMS = {"lorawan": "LoRaWAN", "makerfabs": "Makerfabs", "lutron_caseta": "Caseta", "wirelesstag": "WirelessTag",
-           esphome_radio.PROTOCOL: "ESPHome"}
+           esphome_radio.PROTOCOL: "ESPHome", acurite.PROTOCOL: "AcuRite"}
 
 
 def _to_int(value: Any) -> int | None:
@@ -102,6 +108,7 @@ class RadioHAHub:
         self._flush_unsub: CALLBACK_TYPE | None = None
         self._save_pending = False
         self._shade_ids: set[str] = set()
+        self._ook_unmatched: dict[str, float] = {}      # gateway -> when its last unmatched pulse train was kept
         self._caseta_groups_by_bridge: dict[str, dict] = {}
         self._caseta_groups: dict[str, dict] = {}
         self._caseta_rooms_by_bridge: dict[str, dict] = {}
@@ -1214,6 +1221,12 @@ class RadioHAHub:
             return
         gateway = str(data.get("gateway") or data.get("device_id") or "gateway")
         now, rssi = time.time(), _to_int(data.get("rssi"))
+        if data.get("protocol") == ook.PROTOCOL:
+            self._handle_ook_train(data, gateway, hex_data, now, rssi)
+            return
+        if data.get("protocol") == fsk.PROTOCOL:
+            self._handle_fsk_payload(data, gateway, hex_data, now, rssi)
+            return
         try:
             rec = self.tracker.handle(now, gateway, hex_data, rssi, _to_int(data.get("lqi")),
                                 radio=str(data.get("radio") or "radio1"),
@@ -1228,6 +1241,41 @@ class RadioHAHub:
                                            rec["protocol"], rec.get("summary"), rssi, rec["hex"])
         except Exception:  # noqa: BLE001 - one bad packet must not stop the listener
             _LOGGER.exception("RadioHA could not process packet %s", hex_data)
+
+    def _handle_ook_train(self, data: dict, gateway: str, hex_data: str, now: float, rssi: int | None) -> None:
+        """A raw pulse train from a generic on/off-keyed gateway: slice it with each known profile and pass every
+        message on as that profile's protocol. A train nothing matches is kept as a raw packet, at most one every
+        few seconds for each gateway, so noise cannot fill the packet list."""
+        common = {"radio": str(data.get("radio") or "radio1"), "frequency": _to_int(data.get("frequency")),
+                  "ha_device_id": data.get("device_id")}
+        try:
+            found = ook.messages(ook.parse_edges(hex_data))
+            for protocol, message in found:
+                self.tracker.handle(now, gateway, message.hex(), rssi, protocol=protocol, **common)
+            if not found and now - self._ook_unmatched.get(gateway, 0) >= OOK_UNMATCHED_S:
+                self._ook_unmatched[gateway] = now
+                self.tracker.handle(now, gateway, hex_data, rssi, protocol=ook.PROTOCOL, **common)
+            radio = self.tracker.gateways.get(gateway, {}).get("radios", {}).get(common["radio"])
+            if radio is not None:
+                radio["protocol"] = ook.PROTOCOL      # the radio is generic, whichever decoder its last train went to
+        except Exception:  # noqa: BLE001 - one bad train must not stop the listener
+            _LOGGER.exception("RadioHA could not process a pulse train from %s", gateway)
+
+    def _handle_fsk_payload(self, data: dict, gateway: str, hex_data: str, now: float, rssi: int | None) -> None:
+        """Bytes a generic gateway took after its marker: let the profile it was set to find the messages in them
+        and pass each on as that profile's protocol. Bytes with no valid message (a false lock on noise, a damaged
+        packet) are kept as a raw packet, at most one every few seconds for each gateway."""
+        common = {"radio": str(data.get("radio") or "radio1"), "frequency": _to_int(data.get("frequency")),
+                  "ha_device_id": data.get("device_id")}
+        try:
+            found = fsk.messages(str(data.get("profile") or ""), bytes.fromhex(hex_data.replace(" ", "")))
+            for protocol, message in found:
+                self.tracker.handle(now, gateway, message.hex(), rssi, protocol=protocol, **common)
+            if not found and now - self._ook_unmatched.get(gateway, 0) >= OOK_UNMATCHED_S:
+                self._ook_unmatched[gateway] = now
+                self.tracker.handle(now, gateway, hex_data, rssi, protocol=fsk.PROTOCOL, **common)
+        except Exception:  # noqa: BLE001 - one bad payload must not stop the listener
+            _LOGGER.exception("RadioHA could not process an FSK payload from %s", gateway)
 
     def _on_new_device(self, dev: dict) -> None:
         self._resolve(dev)
@@ -1431,7 +1479,7 @@ class RadioHAHub:
         if lorawan_status is not None or self.hass.services.has_service("esphome", self._link_service(gw["key"])):
             offered.add("lorawan")
         if config["configurable"]:
-            offered.update(config["options"])
+            offered.update(config["listen_options"])
             if "sync" in config["entities"]:
                 offered.update(("lutron_caseta", "wirelesstag"))
             if "makerfabs_ready" in config["entities"]:
@@ -1460,7 +1508,8 @@ class RadioHAHub:
         """Current radio settings of a gateway, read from its ESPHome configuration entities."""
         out: dict[str, Any] = {"configurable": False, "entities": {}, "protocol": None, "frequency": None, "sync": None,
                                "correction": None, "auto": None, "ack_slot": None, "makerfabs_ready": None, "espnow_ready": None,
-                               "options": [], "frequency_bounds": None}
+                               "options": [], "frequency_bounds": None, "settings": None, "radio_mode": None,
+                               "listen_options": []}
         device_id = gw.get("ha_device_id")
         if not device_id:
             return out
@@ -1481,6 +1530,15 @@ class RadioHAHub:
                             if all(value is not None for value in limits):
                                 out["frequency_bounds"] = limits
         out["configurable"] = "protocol" in out["entities"] and "frequency" in out["entities"]
+        # A generic gateway offers signal types ("ook", "fsk"). What it listens for in fsk mode is the profile RadioHA
+        # gave it, so report that as its protocol and offer every profile in place of the bare mode.
+        out["radio_mode"] = out["protocol"]
+        generic = fsk.PROTOCOL in out["options"] and "settings" in out["entities"]
+        if generic and out["protocol"] == fsk.PROTOCOL:
+            out["protocol"] = fsk.profile_of(out["settings"])
+        out["listen_options"] = [option for option in out["options"] if not (generic and option == fsk.PROTOCOL)]
+        if generic:
+            out["listen_options"] += list(fsk.PROFILES)
         return out
 
     async def async_configure_gateway(self, key: str, protocol: str | None, frequency: float | None,
@@ -1501,8 +1559,16 @@ class RadioHAHub:
         entities = config["entities"]
         if "protocol" not in entities or "frequency" not in entities:
             raise ValueError("This gateway's firmware has no configuration entities")
-        if protocol is not None and config["options"] and protocol not in config["options"]:
+        if protocol is not None and config["listen_options"] and protocol not in config["listen_options"]:
             raise ValueError("This gateway does not support the selected system")
+        # On a generic gateway an FSK device family is the fsk mode plus that family's radio settings.
+        settings = None
+        if protocol in fsk.PROFILES and protocol not in config["options"]:
+            settings, protocol_option = fsk.settings(protocol), fsk.PROTOCOL
+            if frequency is None and config["protocol"] != protocol:
+                frequency = fsk.PROFILES[protocol]["frequency"]
+        else:
+            protocol_option = protocol
         if frequency is not None and (bounds := config["frequency_bounds"]):
             if not bounds[0] <= frequency <= bounds[1]:
                 raise ValueError(f"Frequency must be between {bounds[0]:g} and {bounds[1]:g} MHz")
@@ -1510,8 +1576,10 @@ class RadioHAHub:
         if "ack_slot" in entities and (protocol is not None or frequency is not None or sync is not None):
             await self._async_set_ack_slot(entities["ack_slot"], 0)
         # Order matters: choosing a protocol makes the gateway load that protocol's default frequency.
-        if protocol is not None:
-            await call("select", "select_option", {"entity_id": entities["protocol"], "option": protocol}, blocking=True)
+        if settings is not None:
+            await call("text", "set_value", {"entity_id": entities["settings"], "value": settings}, blocking=True)
+        if protocol_option is not None:
+            await call("select", "select_option", {"entity_id": entities["protocol"], "option": protocol_option}, blocking=True)
         if frequency is not None:
             await call("number", "set_value", {"entity_id": entities["frequency"], "value": frequency}, blocking=True)
         if sync is not None and "sync" in entities:
@@ -1988,7 +2056,10 @@ class RadioHAHub:
         """Every known protocol with its state for the gateways deployed here."""
         library = await self.hass.async_add_executor_job(protocols.load_library)
         profiles = len(self.lorawan_joins.profile_library()) if self.lorawan_joins else 0
-        return protocols.catalog([self.gateway_view(g) for g in self.tracker.gateways.values()], library, profiles)
+        counts: dict[str, int] = {}
+        for dev in self.tracker.devices.values():
+            counts[dev["protocol"]] = counts.get(dev["protocol"], 0) + 1
+        return protocols.catalog([self.gateway_view(g) for g in self.tracker.gateways.values()], library, profiles, counts)
 
     def snapshot(self) -> dict:
         return {"now": time.time(),

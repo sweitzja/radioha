@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import deque
 from typing import Callable
 
-from . import esphome_radio, lorawan, makerfabs, wirelesstag
+from . import acurite, esphome_radio, fsk, lorawan, makerfabs, ook, wirelesstag
 from .const import KIND_LORAWAN, KIND_MAKERFABS_SOIL, KIND_SHADE, MAKERFABS_STALE_S
 from .decoder import decode
 
@@ -15,7 +15,8 @@ DEDUP_WT_S = 20.0      # WirelessTag: a tag repeats an unacknowledged reading fo
 EWMA = 0.3
 
 _PACKET_DECODERS = {"lutron_caseta": decode, "wirelesstag": wirelesstag.decode,
-                    "makerfabs": makerfabs.decode, "lorawan": lorawan.describe}
+                    "makerfabs": makerfabs.decode, "lorawan": lorawan.describe, acurite.PROTOCOL: acurite.decode,
+                    ook.PROTOCOL: ook.describe, fsk.PROTOCOL: fsk.describe}
 
 
 def describe_packet(protocol: str, data: bytes) -> dict:
@@ -31,6 +32,8 @@ def frame_decode(info: dict) -> dict:
         return {"ok": True, "message": "LoRaWAN join request header decoded."}
     if kind == "tag_bad":
         return {"ok": False, "message": "WirelessTag packet checksum did not match."}
+    if kind == "acurite_bad":
+        return {"ok": False, "message": "AcuRite message checksum or parity did not match."}
     if kind in ("raw", "unknown", "device_unknown", "bridge_unknown") or (kind == "tag" and not info.get("values")):
         return {"ok": False, "message": "The radio decoder did not recognize this packet's contents."}
     return {"ok": True, "message": "Radio packet decoded."}
@@ -329,6 +332,20 @@ class Tracker:
 
         return dev, new, False, (dev["key"], data), DEDUP_AIR_S, apply
 
+    def _attribute_acurite(self, data: bytes, info: dict, now: float):
+        if info["kind"] != "weather":
+            return None
+        dev, new = self._device(f"{acurite.PROTOCOL}:{info['device']}", acurite.KIND_5N1, now, protocol=acurite.PROTOCOL)
+
+        def apply() -> bool:
+            st = dev["state"]
+            before = set(st)
+            st.update(info["values"], channel=info["channel"], at=now)
+            return bool(st.keys() - before)       # the two message types carry different readings
+
+        # A transmission is three copies that differ only in a repeat counter: one event.
+        return dev, new, False, (dev["key"], acurite.event_bytes(data)), DEDUP_EVENT_S, apply
+
     def _lorawan_signal(self, dev: dict, gateway: str, observation: dict) -> None:
         at = observation["at"]
         if at <= (dev["signal"].get(gateway, {}).get("last") or 0):
@@ -491,6 +508,8 @@ class Tracker:
             found = self._attribute_wirelesstag(data, info, now, network or "")
         elif protocol == "makerfabs":
             found = self._attribute_makerfabs(data, info, now)
+        elif protocol == acurite.PROTOCOL:
+            found = self._attribute_acurite(data, info, now)
         else:
             found = None
         if found is None:

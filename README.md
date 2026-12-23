@@ -42,6 +42,7 @@ Assistant's own LoRaWAN hub (2026.11 and later) as a connection, beside ChirpSta
 | **Firmware over the radio** | Send a new ESPHome build to a LoRa or ESP-NOW node from the panel. Checked by SHA-256, run on trial, rolled back by itself if it cannot reach RadioHA. |
 | **Device history** | A plain-language record per device: joins, data-rate changes, messages that were not heard, restarts, update steps, and the node's own report of what went wrong. |
 | **433 MHz receive** | Lutron Caseta / Clear Connect Type A (remotes, dimmers, motion sensors, shades: state only, receive only) and WirelessTag tags, on a CC1101. |
+| **433 MHz weather sensors** | AcuRite 5-in-1 (Iris) weather station on an SX1278 board. The gateway forwards raw pulse lengths; RadioHA slices and decodes them. Receive only. |
 | **Raw LoRa** | Makerfabs soil-moisture sensors that broadcast plain LoRa packets. |
 | **Radio tools** | Per-gateway signal for every device, link margin, an airtime sweep of the band, a live view of one channel, a LoRaWAN traffic view with a packet log, a Wi-Fi channel scan for ESP-NOW, and a library of 285 known device protocols. |
 
@@ -482,6 +483,7 @@ What this was built and run on. Other boards with the same chips should work wit
 |---|---|---|---|
 | 433 MHz gateway | ESP32-S3 (PoE) | CC1101 | [`esphome/radioha-gateway.yaml`](esphome/radioha-gateway.yaml) |
 | Raw LoRa gateway | Seeed XIAO ESP32-S3 | RFM95W (SX1276) | [`esphome/radioha-makerfabs.yaml`](esphome/radioha-makerfabs.yaml) |
+| Generic 433 MHz gateway (on/off-keyed pulses or FSK packets; RadioHA sends the settings) | LilyGO T3 V1.6.1 (LoRa32, 433 MHz) | SX1278 | [`esphome/radioha-lilygo-433.yaml`](esphome/radioha-lilygo-433.yaml) |
 | LoRaWAN gateway | LilyGO T-SX1302 | SX1302, 8 channels | Not here: any gateway running the Semtech UDP packet forwarder |
 | LoRaWAN node with a debugging screen | Heltec WiFi LoRa 32 V4 | SX1262 | [`esphome/heltec-v4/`](esphome/heltec-v4/) |
 | Solar LoRaWAN node | Makerfabs SenseLora Soil Moisture (SLSM003) | SX1276 | [`esphome/radioha-senselora-soil.yaml`](esphome/radioha-senselora-soil.yaml) |

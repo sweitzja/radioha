@@ -179,6 +179,10 @@
   #protocols tr[data-proto]{cursor:pointer}#protocols .chip b{font-weight:600;margin-left:2px}#proto-q{min-width:260px}
   #protocols td:first-child{white-space:normal;min-width:170px}
   .proto-detail td{background:rgba(127,127,127,.06);font-size:13px;white-space:normal}
+  .proto-listen{margin-top:10px;display:grid;gap:6px}.proto-listen .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .proto-lost{color:var(--warn);font-size:12px}
+  .warnbox{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;margin:0 0 10px;border-radius:6px;background:rgba(245,166,35,.14);font-size:13px;white-space:normal}
+  .proto-listen .warnbox{margin:0}
   .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
   .gw{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
   .gw .h{display:flex;align-items:center;gap:10px;margin-bottom:12px} .gw .h .ic{width:22px;height:22px;fill:var(--acc)}
@@ -887,7 +891,7 @@
       const [min, max] = this._gwFrequencyBounds(g, v.protocol);
       const dirty = this._gwDirty(g, v), wt = v.protocol === "wirelesstag", busy = this._gwBusy[g.key];
       return `<div class="cfg" aria-label="Radio configuration"><h5>Radio configuration</h5><fieldset ${busy ? "disabled" : ""} style="border:0;margin:0;padding:0;min-width:0"><div class="f">
-        <span>System</span><select aria-label="Gateway system" data-f="protocol">${!v.protocol ? `<option value="" selected disabled>Choose a system</option>` : !protos[v.protocol] ? `<option selected>${esc(v.protocol)}</option>` : ""}${Object.entries(protos).map(([k, p]) => `<option value="${esc(k)}" ${k === v.protocol ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select>
+        <span>Listening for</span><select aria-label="What this gateway listens for" data-f="protocol">${!v.protocol ? `<option value="" selected disabled>Choose a system</option>` : !protos[v.protocol] ? `<option selected>${esc(v.protocol)}</option>` : ""}${Object.entries(protos).map(([k, p]) => `<option value="${esc(k)}" ${k === v.protocol ? "selected" : ""}>${esc(p.label)}</option>`).join("")}</select>
         ${wt && nets.length ? `<span>Network</span><select aria-label="WirelessTag network" data-f="network">${nets.map((n, j) => `<option value="${j}" ${j === i ? "selected" : ""}>${esc(n.label)}</option>`).join("")}<option value="-1" ${i < 0 ? "selected" : ""}>Custom</option></select>` : ""}
         <span>Frequency (MHz)</span><input aria-label="Frequency in MHz" data-f="frequency" inputmode="decimal" value="${esc(v.frequency)}" title="${min} to ${max} MHz">
         ${wt ? `<span>Sync word</span><input data-f="sync" value="${esc(v.sync)}" title="Two bytes in hex, for example 2a d1">` : ""}
@@ -1861,6 +1865,40 @@
       this._protoBuilt = false;
       this._renderProtocols();
     }
+    // One line per gateway that can be switched to this protocol: a button, or what it is doing now.
+    _protoListenHtml(x) {
+      const p = this._proto, admin = this._hass?.user?.is_admin !== false;
+      if (!(x.choices || []).length) return "";
+      return `<div class="proto-listen">${x.choices.map((c) => {
+        const id = `${x.id}|${c.gateway}`, busy = p.busy === id, msg = p.msg && p.msg.id === id ? `<span class="msg ${esc(p.msg.c)}" role="status">${esc(p.msg.t)}</span>` : "";
+        if (c.active) return `<div class="row"><span class="proto-st ok">Listening on ${esc(c.name)}</span>${msg}</div>`;
+        if (!admin) return `<div class="row"><span class="gwn">${esc(c.name)} can listen for this. An administrator can switch it.</span></div>`;
+        if (c.manual) return `<div class="row"><button class="chip" data-proto-act="gateways">Set up on ${esc(c.name)}</button><span class="gwn">Needs a network chosen on the gateway.</span></div>`;
+        const stops = c.stops.map((s) => `${s.name}${s.covered ? ` (still heard by ${s.by.join(", ")})` : " (no other gateway hears it)"}`);
+        const lost = c.stops.some((s) => !s.covered);
+        if (p.confirm === id) return `<div class="row warnbox"><span>Switching ${esc(c.name)} stops it hearing ${esc(stops.join("; "))}.</span>
+          <button class="btn" data-proto-act="listen" data-id="${esc(x.id)}" data-key="${esc(c.gateway)}" data-sure="1" ${busy ? "disabled" : ""}>Switch</button>
+          <button class="chip" data-proto-act="listen-cancel">Cancel</button>${msg}</div>`;
+        return `<div class="row"><button class="chip" data-proto-act="listen" data-id="${esc(x.id)}" data-key="${esc(c.gateway)}" data-sure="${c.stops.length ? 0 : 1}" ${busy ? "disabled" : ""}>Listen on ${esc(c.name)}</button>
+          ${c.stops.length ? `<span class="${lost ? "proto-lost" : "gwn"}">Stops ${esc(stops.join("; "))}</span>` : c.open ? `<span class="gwn">Free: no device depends on what it hears now</span>` : ""}${msg}</div>`;
+      }).join("")}</div>`;
+    }
+    async _protoListen(id, key, sure) {
+      const p = this._proto, x = p.data?.protocols.find((item) => item.id === id), c = x?.choices?.find((item) => item.gateway === key);
+      if (!c || p.busy) return;
+      const tag = `${id}|${key}`;
+      if (!sure) { p.confirm = tag; p.msg = null; this._protoRows(); return; }
+      p.busy = tag; p.msg = { id: tag, t: "Sending to the gateway…" }; this._protoRows();
+      try {
+        const msg = { type: "radioha/gateway/configure", key, protocol: c.setting };
+        if (c.frequency != null) msg.frequency = c.frequency;
+        const res = await this._hass.callWS(msg);
+        this._gateways.set(res.key, res);
+        p.msg = { id: tag, t: `${c.name} is now listening for this.`, c: "ok" };
+      } catch (err) { p.msg = { id: tag, t: (err && err.message) || String(err), c: "err" }; }
+      p.busy = null; p.confirm = null;
+      await this._loadProtocols();
+    }
     _renderProtocols() {
       const box = this.shadowRoot.getElementById("protocols"), p = this._proto;
       if (this._tab !== "protocols") { this._protoBuilt = false; return; }
@@ -1881,7 +1919,9 @@
         : `<div class="empty">No gateway has reported yet, so nothing can be received.</div>`;
       const chips = [["now", "Available now", c.running + c.ready], ["capture", "Record only", c.capture], ["no_decoder", "No decoder yet", c.no_decoder],
         ["no_radio", "Needs another radio", c.no_radio], ["all", "All", p.data.protocols.length]];
-      box.innerHTML = `<div class="note" style="margin:0 0 10px">Your radios. A radio listens to one protocol at a time, so what is available depends on what each gateway is set to.</div>
+      const unheard = (p.data.unheard || []).map((u) => `<div class="warnbox row"><span>No gateway is listening for <b>${esc(u.name)}</b> (${u.devices} ${u.devices === 1 ? "device" : "devices"}).</span>
+          <button class="chip" data-proto-open="${esc(u.id)}" data-proto-tab="${u.state === "ready" ? "now" : "no_radio"}">${u.state === "ready" ? "Choose a gateway" : "Show"}</button></div>`).join("");
+      box.innerHTML = `${unheard}<div class="note" style="margin:0 0 10px">Pick what you want to hear in the list below and choose a gateway for it: RadioHA sets the frequency and radio settings. A radio listens to one setting at a time, so what is available depends on what each gateway is set to.</div>
         <div class="cards">${radios}</div>
         <div class="bar" style="margin-top:18px"><input id="proto-q" placeholder="Search brand, model, kind or frequency" value="${esc(p.q)}">
           <span id="proto-chips">${chips.map(([k, l, n]) => `<button class="chip ${p.state === k ? "on" : ""}" data-proto-state="${k}">${l} <b>${n}</b></button>`).join(" ")}</span></div>
@@ -1909,7 +1949,8 @@
         if (open) {
           const actions = [];
           if (x.id === "lorawan") actions.push(`<button class="chip" data-proto-act="profiles">Open LoRaWAN profiles (${x.profiles})</button>`);
-          if (x.state === "ready") actions.push(`<button class="chip" data-proto-act="gateways">Go to Gateways</button>`);
+          const listen = this._protoListenHtml(x);
+          if (x.state === "ready" && !listen) actions.push(`<button class="chip" data-proto-act="gateways">Go to Gateways</button>`);
           if (x.state === "capture") for (const key of x.gateways) for (const f of x.frequencies_mhz || []) {
             const g = this._gateways.get(key), b = g && this._gwFrequencyBounds(g, this._gwConfig(g).protocol);
             if (g && b && f >= b[0] && f <= b[1]) actions.push(`<button class="chip" data-proto-act="watch" data-key="${esc(key)}" data-mhz="${f}">Record ${f} MHz on ${esc(g.name)}</button>`);
@@ -1919,7 +1960,7 @@
             <span>Coding</span><span>${esc(x.coding || "—")}${x.short_us ? ` · shortest pulse ${esc(x.short_us)} µs` : ""}</span>
             <span>Radio types</span><span>${esc((x.radios || []).map((t) => p.data.radio_types[t]?.label || t).join(", ") || "—")}</span>
             <span>Decoder</span><span>${esc(x.decoder)}${x.rtl_433_protocol != null ? ` protocol ${esc(x.rtl_433_protocol)}` : ""}${x.decoder === "rtl_433" && x.source ? ` · ${esc(x.source.replace("rtl_433 ", ""))}` : ""}</span></div>
-            ${actions.length ? `<div class="wt-actions">${actions.join(" ")}</div>` : ""}</td></tr>`;
+            ${listen}${actions.length ? `<div class="wt-actions">${actions.join(" ")}</div>` : ""}</td></tr>`;
         }
         return `<tr data-proto="${esc(x.id)}" class="${open ? "sel" : ""}"><td><div class="nm"><div><span>${esc(x.name)}</span></div></div></td>
           <td class="hide-s">${esc(x.category)}</td><td>${freq}</td><td class="hide-s">${esc(({ OOK: "On/off keying", FSK: "FSK" })[x.keying] || x.keying)}</td>
@@ -1929,7 +1970,10 @@
     }
     _protoClick(e) {
       const p = this._proto, chip = e.target.closest("[data-proto-state]"), act = e.target.closest("[data-proto-act]"), row = e.target.closest("tr[data-proto]");
-      if (chip) {
+      const jump = e.target.closest("[data-proto-open]");
+      if (jump) {
+        p.state = jump.dataset.protoTab; p.q = ""; p.open = jump.dataset.protoOpen; this._protoBuilt = false; this._renderProtocols();
+      } else if (chip) {
         p.state = chip.dataset.protoState; p.open = null;
         this.shadowRoot.querySelectorAll("#proto-chips .chip").forEach((b) => b.classList.toggle("on", b === chip));
         this._protoRows();
@@ -1937,6 +1981,8 @@
         const what = act.dataset.protoAct;
         if (what === "profiles") this._openProfileLibrary();
         else if (what === "gateways") { this._tab = "gateways"; this._render(); }
+        else if (what === "listen") this._protoListen(act.dataset.id, act.dataset.key, act.dataset.sure === "1");
+        else if (what === "listen-cancel") { p.confirm = null; this._protoRows(); }
         else if (what === "watch") {
           const key = act.dataset.key, mhz = Number(act.dataset.mhz);
           this._tab = "airtime"; this._airGw = key; this._airLiveState(key).capture = "ook";
@@ -3179,7 +3225,7 @@
         if (!bridge && s.level_pct == null) return "";
         return `<span class="st ${(bridge ? bridge.on : s.level_pct > 0) ? "on" : ""}">${label(level)}</span>${bridge ? ' <span class="gwn">Lutron bridge</span>' : ""}`;
       }
-      if (d.protocol === "wirelesstag" || d.protocol === "makerfabs" || d.protocol === "lorawan") {
+      if (d.protocol === "wirelesstag" || d.protocol === "makerfabs" || d.protocol === "lorawan" || d.protocol === "acurite") {
         const out = [];
         if (s.soil_adc != null) out.push(`<span class="st">Soil ADC ${esc(s.soil_adc)}</span>`);
         if (s.soil_moisture_pct != null) out.push(`<span class="st">${esc(s.soil_moisture_pct)}% soil moisture</span>`);
@@ -3187,6 +3233,8 @@
         if (s.wet != null) out.push(s.wet ? `<span class="st on">Wet${s.wet_probes ? " (" + s.wet_probes + ")" : ""}</span>` : `<span class="st">Dry</span>`);
         if (s.temperature != null) out.push(`<span class="st">${this._temp(s.temperature)}</span>`);
         if (s.humidity != null) out.push(`<span class="st">${s.humidity.toFixed(0)} %</span>`);
+        if (d.protocol === "acurite" && s.wind_speed_ms != null) out.push(`<span class="st">Wind ${esc((s.wind_speed_ms * 3.6).toFixed(1))} km/h${s.wind_direction_deg != null ? " from " + esc(s.wind_direction_deg) + "°" : ""}</span>`);
+        if (d.protocol === "acurite" && s.rain_accumulation_mm != null) out.push(`<span class="st" title="The station's running rain counter">Rain ${esc(s.rain_accumulation_mm.toFixed(1))} mm</span>`);
         if (s.pressure_kpa != null) out.push(`<span class="st">${esc(s.pressure_kpa.toFixed(1))} kPa</span>`);
         if (s.co2_ppm != null) out.push(`<span class="st">CO₂ ${esc(Math.round(s.co2_ppm))} ppm</span>`);
         if (s.soil_ph != null) out.push(`<span class="st">pH ${esc(s.soil_ph.toFixed(2))}</span>`);
