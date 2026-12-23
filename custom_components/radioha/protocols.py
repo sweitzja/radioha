@@ -23,6 +23,7 @@ LIBRARY_FILE = Path(__file__).with_name("device_library.json")
 RADIOS = {
     "CC1101": {"label": "CC1101", "ranges": [(300, 348), (387, 464), (779, 928)], "keying": ["OOK", "FSK"]},
     "SX127x": {"label": "SX127x", "ranges": [(863, 928)], "keying": ["OOK", "FSK", "LoRa"]},
+    "SX126x": {"label": "SX126x", "ranges": [(863, 928)], "keying": ["LoRa"]},
     "SX1302": {"label": "SX1302 concentrator", "ranges": [(863, 928)], "keying": ["LoRa"]},
     "ESP-NOW": {"label": "ESP32 Wi-Fi radio", "ranges": [(2400, 2484)], "keying": ["ESP-NOW"]},
 }
@@ -61,12 +62,20 @@ def load_library() -> list[dict]:
     return [device for device in devices if device.get("source") != "radioha"]
 
 
+CHIP_FAMILIES = {"cc1101": "CC1101", "sx127x": "SX127x", "sx126x": "SX126x"}
+
+
 def radio_types(gateway: dict) -> list[str]:
     """Radio chips on a gateway, worked out from what its firmware offers."""
     supported = set(gateway.get("supported_protocols") or [])
     found = []
     if gateway.get("lorawan") is not None:
         found.append("SX1302")
+    # A gateway on the radioha component names its chip with every packet.
+    named = [CHIP_FAMILIES[radio] for radio in gateway.get("radios") or {} if radio in CHIP_FAMILIES]
+    if named:
+        found += named
+        supported = set()
     # An SX127x gateway built for on/off-keyed sensors can offer Caseta too, so Caseta alone does not mean a CC1101.
     if "wirelesstag" in supported or ("lutron_caseta" in supported and "ook" not in supported):
         found.append("CC1101")

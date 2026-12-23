@@ -1,0 +1,45 @@
+# Heltec WiFi LoRa 32 V4 (ESP32-S3, SX1262 with an amplifier) as a RadioHA gateway on 915 MHz. Receive only.
+# Everything the radio does is chosen in RadioHA (Gateways > Listen for): this file only says which chip and pins.
+# The same board as a LoRaWAN node with a screen is radioha-heltec-v4.yaml. Board notes: README.md in this folder.
+esphome:
+  name: radioha-heltec-v4
+  friendly_name: RadioHA Heltec V4
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret radioha_heltec_api_key
+
+ota:
+  - platform: esphome
+    password: !secret radioha_heltec_ota_password
+
+external_components:
+  - source: github://sweitzja/radioha@main   # in a clone of the repository: {type: local, path: ../components}
+    components: [radioha]
+
+spi:
+  clk_pin: GPIO9
+  mosi_pin: GPIO10
+  miso_pin: GPIO11
+
+radioha:
+  chip: sx1262
+  cs_pin: GPIO8
+  rst_pin: GPIO12
+  busy_pin: GPIO13
+  tcxo_voltage: 1.8V
+  front_end: heltec_v4    # finds out by itself whether the amplifier is a GC1109 (to V4.2) or a KCT8103L (V4.3)

@@ -2,7 +2,7 @@
 
 The LoRa gateway uses a Seeed XIAO ESP32-S3 with an Adafruit RFM95W breakout (product 3072). Its first system profile, **Makerfabs**, receives stock soil-sensor broadcasts at 915 MHz. The gateway forwards raw packet bytes, frequency, RSSI, and SNR over the encrypted ESPHome API. RadioHA decodes the payload for the selected system and preserves unrecognized packets in **Live packets**.
 
-The gateway profile and payload decoder are separate from the radio driver. Additional raw LoRa profiles can share the packet transport. See [ESPHome sensor reporting](ESPHOME_RADIO.md) for automatic sensor discovery and scheduled reports over raw LoRa or ESP-NOW. LoRaWAN has a separate gateway and network-server path.
+The gateway runs the [`radioha` component](GATEWAY_COMPONENT.md): RadioHA sends it the LoRa channel settings of the chosen profile and decodes the packets it sends back. The gateway profile and payload decoder are separate from the radio driver. Additional raw LoRa profiles can share the packet transport. See [ESPHome sensor reporting](ESPHOME_RADIO.md) for automatic sensor discovery and scheduled reports over raw LoRa or ESP-NOW. LoRaWAN has a separate gateway and network-server path.
 
 ## Receiver wiring
 
@@ -17,13 +17,13 @@ The gateway profile and payload decoder are separate from the radio driver. Addi
 
 The Makerfabs profile uses 125 kHz bandwidth, spreading factor 9, coding rate 4/7, a preamble of eight symbols, explicit headers, and sync word `0x12`. This receive-only build allows tuning from 902 to 928 MHz. **Gateways** shows the system, tuned frequency, and radio readiness before the first sensor packet.
 
-The **ESPHome sensors** profile on the RFM95 uses SF9, 125 kHz, coding rate 4/5, and public sync word `0x34` to receive RadioHA packets from senders such as a factory Wio-E5 in raw test mode. One RFM95 listens to one profile at a time. Changing the profile or frequency saves the setting and restarts the gateway to apply it. Select **Makerfabs** for the stock soil probes.
+The **ESPHome sensors** profile on the RFM95 uses SF9, 125 kHz, coding rate 4/5, and public sync word `0x34` to receive RadioHA packets from senders such as a factory Wio-E5 in raw test mode. One RFM95 listens to one profile at a time. Changing the profile or frequency saves the setting and retunes the radio at once. Select **Makerfabs** for the stock soil probes.
 
 ## Build and install
 
 Use [radioha-makerfabs.yaml](../esphome/radioha-makerfabs.yaml) in ESPHome Device Builder. It references four scoped `radioha_makerfabs_*` ESPHome secrets for Wi-Fi, the native API, and OTA. On a first install, flash by USB and enroll the node in Home Assistant's ESPHome integration. Use **Reconfigure** on the existing ESPHome entry when reusing the same XIAO. After the first install, update the gateway over ESPHome OTA.
 
-Keep [sx127x_spectrum.h](../esphome/sx127x_spectrum.h) beside the YAML when building. In **Airtime**, the Makerfabs gateway can sweep 902–928 MHz in 50 kHz steps over a window up to 8 MHz wide. The chart reports samples from the 125 kHz receive filter, so neighboring points overlap. The gateway pauses packet forwarding while it sweeps and restores its saved receive frequency before returning to packet reception. RadioHA retains the latest measurements and aggregates successive sweeps. The Z-Wave markers are US reference frequencies for comparison with the measured energy. [Silicon Labs Z-Wave channel guide](https://pages.silabs.com/rs/634-SLU-379/images/Z-Wave-Selector-Guide-SiliconLabs.pdf#page=8)
+In **Airtime**, the Makerfabs gateway can sweep 902–928 MHz in 50 kHz steps over a window up to 8 MHz wide. The chart reports samples from the 125 kHz receive filter, so neighboring points overlap. The gateway receives nothing while it sweeps (a few seconds) and then listens again as before. RadioHA retains the latest measurements and aggregates successive sweeps. The Z-Wave markers are US reference frequencies for comparison with the measured energy. [Silicon Labs Z-Wave channel guide](https://pages.silabs.com/rs/634-SLU-379/images/Z-Wave-Selector-Guide-SiliconLabs.pdf#page=8)
 
 The LilyGO gateway runs a separate SX1302 packet forwarder. The Semtech-supported energy scan uses an additional SX1261 receiver. The current LilyGO firmware has that scan path disabled. The Makerfabs scanner measures the same 915 MHz band independently of the LoRaWAN gateway. [Semtech spectral scan utility](https://github.com/Lora-net/sx1302_hal/blob/master/util_spectral_scan/readme.md)
 

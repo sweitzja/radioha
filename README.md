@@ -42,7 +42,7 @@ Assistant's own LoRaWAN hub (2026.11 and later) as a connection, beside ChirpSta
 | **Firmware over the radio** | Send a new ESPHome build to a LoRa or ESP-NOW node from the panel. Checked by SHA-256, run on trial, rolled back by itself if it cannot reach RadioHA. |
 | **Device history** | A plain-language record per device: joins, data-rate changes, messages that were not heard, restarts, update steps, and the node's own report of what went wrong. |
 | **433 MHz receive** | Lutron Caseta / Clear Connect Type A (remotes, dimmers, motion sensors, shades: state only, receive only) and WirelessTag tags, on a CC1101. |
-| **433 MHz weather sensors** | AcuRite 5-in-1 (Iris) weather station on an SX1278 board. The gateway forwards raw pulse lengths; RadioHA slices and decodes them. Receive only. |
+| **433 MHz weather sensors** | AcuRite 5-in-1 (Iris) weather station on an SX1278 or CC1101 gateway. The gateway forwards raw pulse lengths; RadioHA slices and decodes them. Receive only. |
 | **Raw LoRa** | Makerfabs soil-moisture sensors that broadcast plain LoRa packets. |
 | **Radio tools** | Per-gateway signal for every device, link margin, an airtime sweep of the band, a live view of one channel, a LoRaWAN traffic view with a packet log, a Wi-Fi channel scan for ESP-NOW, and a library of 285 known device protocols. |
 
@@ -101,21 +101,23 @@ What that gives you that the bridge alone does not:
 
 What was learned about the protocol by listening is in [docs/LUTRON_CASETA.md](docs/LUTRON_CASETA.md).
 
-### 2. WirelessTag tags without the cloud (CC1101, 433 MHz)
+### 2. WirelessTag tags without the cloud (CC1101 or SX1278, 433 MHz)
 
-The same CC1101 gateway, set to the WirelessTag system, hears Cao Gadgets tags directly: temperature and humidity
+A 433 MHz gateway set to the WirelessTag system hears Cao Gadgets tags directly: temperature and humidity
 tags, motion (PIR) tags, water-leak tags, and the Tag Manager hubs themselves. Readings and battery voltage become
 Home Assistant entities with no cloud account in the path.
 
 <img src="docs/images/wirelesstag-tag.png" width="353" alt="A WirelessTag temperature and humidity tag">
 
-A CC1101 listens to one system at a time, so one gateway serves Caseta *or* WirelessTag. Use two gateways for both.
+A radio listens to one system at a time, so one gateway serves Caseta *or* WirelessTag. Use two gateways for both.
+RadioHA only listens: acknowledging a tag or waking one, which the earlier CC1101 firmware could do, is not in the
+current gateway firmware.
 
-### 3. One gateway, retuned from Home Assistant (CC1101)
+### 3. One gateway, retuned from Home Assistant (any ESP32 gateway)
 
 The system, the frequency and the crystal trim of a gateway's radio are settings, not firmware. Change them on the
-gateway's card and the gateway keeps them in flash. A crystal correction can also run by itself, tuning the radio
-to the devices it hears.
+gateway's card and the gateway keeps them in flash. For WirelessTag, whose signal is narrow, RadioHA also keeps the
+crystal trim right by itself from the frequency offset the gateway reports with each frame.
 
 <img src="docs/images/gateway-reconfigure.png" width="370" alt="Reconfiguring the CC1101 from the gateway card">
 
@@ -137,7 +139,11 @@ Tools for the question "what is that signal, and is my channel clean?":
 
 ### 5. Record devices RadioHA cannot decode yet (CC1101)
 
-The CC1101 gateway can capture the raw pulses of a burst while it is parked on a channel. The export includes them
+*Not in the current gateway firmware: capture on a parked channel was part of the CC1101 firmware before the
+`radioha` component. A gateway set to on/off keying now forwards every burst it hears, and RadioHA keeps the ones
+it cannot decode as raw packets in Live packets.*
+
+The CC1101 gateway could capture the raw pulses of a burst while it is parked on a channel. The export includes them
 in rtl_433's pulse format, so rtl_433's decoders can be tried on a device RadioHA has no decoder for. The Protocols
 tab lists 167 device types this applies to (weather stations, thermometers, remotes, tyre sensors and more).
 
@@ -481,9 +487,10 @@ What this was built and run on. Other boards with the same chips should work wit
 
 | Role | Board | Radio | Firmware in this repository |
 |---|---|---|---|
-| 433 MHz gateway | ESP32-S3 (PoE) | CC1101 | [`esphome/radioha-gateway.yaml`](esphome/radioha-gateway.yaml) |
-| Raw LoRa gateway | Seeed XIAO ESP32-S3 | RFM95W (SX1276) | [`esphome/radioha-makerfabs.yaml`](esphome/radioha-makerfabs.yaml) |
-| Generic 433 MHz gateway (on/off-keyed pulses or FSK packets; RadioHA sends the settings) | LilyGO T3 V1.6.1 (LoRa32, 433 MHz) | SX1278 | [`esphome/radioha-lilygo-433.yaml`](esphome/radioha-lilygo-433.yaml) |
+| 433 MHz gateway (on/off keying, FSK) | ESP32-S3 with W5500 Ethernet | CC1101 | [`esphome/radioha-gateway.yaml`](esphome/radioha-gateway.yaml) |
+| 433 MHz gateway (on/off keying, FSK, LoRa) | LilyGO T3 V1.6.1 (LoRa32, 433 MHz) | SX1278 | [`esphome/radioha-lilygo-433.yaml`](esphome/radioha-lilygo-433.yaml) |
+| 915 MHz gateway (LoRa, FSK) | Seeed XIAO ESP32-S3 | RFM95W (SX1276) | [`esphome/radioha-makerfabs.yaml`](esphome/radioha-makerfabs.yaml) |
+| 915 MHz gateway (LoRa). Built, not yet run on the board. | Heltec WiFi LoRa 32 V4 | SX1262 | [`esphome/heltec-v4/radioha-heltec-v4-gateway.yaml`](esphome/heltec-v4/radioha-heltec-v4-gateway.yaml) |
 | LoRaWAN gateway | LilyGO T-SX1302 | SX1302, 8 channels | Not here: any gateway running the Semtech UDP packet forwarder |
 | LoRaWAN node with a debugging screen | Heltec WiFi LoRa 32 V4 | SX1262 | [`esphome/heltec-v4/`](esphome/heltec-v4/) |
 | Solar LoRaWAN node | Makerfabs SenseLora Soil Moisture (SLSM003) | SX1276 | [`esphome/radioha-senselora-soil.yaml`](esphome/radioha-senselora-soil.yaml) |
@@ -530,10 +537,30 @@ Gateways listed under `gateways:` by an older version are taken over once and ca
 
 ### An ESP32 gateway
 
-Flash one of the gateway YAML files with ESPHome and add the device to Home Assistant through the ESPHome
-integration. RadioHA finds the gateway by itself; **Add a gateway** on the Gateways tab lists the ESPHome devices
-it recognises as gateways. Wiring and settings:
-[docs/LORA_GATEWAY.md](docs/LORA_GATEWAY.md) and [docs/GATEWAY_DESIGN.md](docs/GATEWAY_DESIGN.md).
+Every ESP32 gateway runs the same ESPHome component, `radioha`. A board's YAML names its radio chip and pins and
+nothing else:
+
+```yaml
+external_components:
+  - source: github://sweitzja/radioha@main
+    components: [radioha]
+
+spi: {clk_pin: GPIO5, miso_pin: GPIO19, mosi_pin: GPIO27}
+
+radioha:
+  chip: sx1278        # or sx1276, sx1262, cc1101
+  cs_pin: GPIO18
+  rst_pin: GPIO23
+  dio0_pin: GPIO26
+  data_pin: GPIO32    # for on/off keying
+```
+
+Flash it with ESPHome, add the device to Home Assistant through the ESPHome integration, and allow it to perform
+Home Assistant actions. RadioHA finds the gateway by itself, and **Listen for** on its card offers every system the
+chip can receive. Choosing one sends the gateway its frequency, signal type and radio settings; the gateway sends
+back raw pulses, bytes or packets and RadioHA decodes them. The firmware holds no device knowledge, so a new device
+type is an update of the integration only. Options, the settings RadioHA sends and what comes back:
+[docs/GATEWAY_COMPONENT.md](docs/GATEWAY_COMPONENT.md). Background: [docs/GATEWAY_DESIGN.md](docs/GATEWAY_DESIGN.md).
 
 ### An ESPHome node
 

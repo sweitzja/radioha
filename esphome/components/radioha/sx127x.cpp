@@ -191,7 +191,9 @@ void Sx127x::listen_fsk_ook_(const Tuning &tuning) {
   }
   // Gain automatic and free-running, frequency correction off. With gain and correction set once on a preamble and
   // then held, weak packets that followed strong ones were lost (17 of 48 at -70 dBm after -54 dBm; 100 of 100 so).
-  this->write_(REG_RX_CONFIG, 0x08);
+  // Automatic gain always. Frequency correction only when asked for: it restarts on each preamble, which costs
+  // the start of a message that follows another closely (Lutron), and a narrow signal (WirelessTag) needs it.
+  this->write_(REG_RX_CONFIG, tuning.afc ? 0x1E : 0x08);
   this->write_(REG_FIFO_THRESH, 0x80);
   this->write_(REG_PAYLOAD_LENGTH, tuning.bytes);
   this->write_(REG_PACKET_CONFIG_1, 0x00);      // fixed length, no checksum, bytes as they are

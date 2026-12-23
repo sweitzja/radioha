@@ -1,5 +1,7 @@
 # Pulse capture on a parked channel (experimental, panel 0.4.39)
 
+> **2026-12-23:** capture on a parked channel was part of the CC1101 firmware before the `radioha` component and is not in the current gateway firmware (`radioha_pulses.h` and the old `radioha-gateway.yaml` are in the repository history). A gateway in `ook` mode now forwards every burst; RadioHA keeps the ones it cannot decode as raw packets.
+
 Goal: get something out of the CC1101 gateway that rtl_433 can try its decoders on, for bursts RadioHA cannot decode.
 
 Status: built, unit-tested and compiled on 2026-12-07. Edges do arrive from the radio (about 45,000 a second on noise in FSK mode, measured). **No real signal has been captured and decoded yet.** The register values for on/off keying come from memory of TI's recommended settings, not from a test on this board.

@@ -1,5 +1,7 @@
 # Airtime: live view of one channel
 
+> **2026-12-23:** the gateway side of the live view now lives in the `radioha` component (`esphome/components/radioha/radioha.cpp`, action `watch_radio_channel`) for every chip. The firmware files named below are in the repository history. Reject events and pulse capture during a watch are not in the component.
+
 Added 2026-12-07 (panel 0.4.34, shared-use rules in 0.4.35). Flow in the panel: **Airtime** tab → run a sweep → click a bar to pin a channel →
 **Watch <frequency> live**. There is also a **Watch receive channel live** button that needs no sweep.
 

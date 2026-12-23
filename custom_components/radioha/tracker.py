@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import deque
 from typing import Callable
 
-from . import acurite, esphome_radio, fsk, lorawan, makerfabs, ook, wirelesstag
+from . import acurite, esphome_radio, fsk, lora, lorawan, makerfabs, ook, wirelesstag
 from .const import KIND_LORAWAN, KIND_MAKERFABS_SOIL, KIND_SHADE, MAKERFABS_STALE_S
 from .decoder import decode
 
@@ -16,7 +16,7 @@ EWMA = 0.3
 
 _PACKET_DECODERS = {"lutron_caseta": decode, "wirelesstag": wirelesstag.decode,
                     "makerfabs": makerfabs.decode, "lorawan": lorawan.describe, acurite.PROTOCOL: acurite.decode,
-                    ook.PROTOCOL: ook.describe, fsk.PROTOCOL: fsk.describe}
+                    ook.PROTOCOL: ook.describe, fsk.PROTOCOL: fsk.describe, lora.PROTOCOL: lora.describe}
 
 
 def describe_packet(protocol: str, data: bytes) -> dict:

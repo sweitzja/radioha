@@ -1,5 +1,6 @@
 #pragma once
 
+#include "esphome/components/api/custom_api_device.h"
 #include "esphome/components/number/number.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/text/text.h"
@@ -62,7 +63,13 @@ class RadioText : public text::Text {
 ///   ook   four hex digits for each stretch of signal: bits 0-14 microseconds, bit 15 set while the carrier was on
 ///   fsk   the bytes after the marker
 ///   lora  the packet
-class Gateway : public Component {
+/// It also measures channels on request (RadioHA's Airtime sweep): the action scan_radio_channels(start_khz, end_khz,
+/// scan_id) steps through the range 50 kHz at a time with the receiver set as it is, and sends the levels as
+/// esphome.radioha_spectrum events. Nothing is received while it sweeps, a few seconds.
+/// And it shows one channel live (Airtime's live view): watch_radio_channel(khz, seconds, watch_id) sends the level
+/// 60 times a second as esphome.radioha_watch events. khz = 0 stays on the receive frequency and keeps receiving;
+/// another frequency parks the radio there until the time is up. seconds = 0 ends the watch.
+class Gateway : public Component, public api::CustomAPIDevice {
  public:
   void set_chip(Chip *chip) { this->chip_ = chip; }
   void set_data_pin(InternalGPIOPin *pin) { this->data_pin_ = pin; }
@@ -102,6 +109,13 @@ class Gateway : public Component {
   void changed_();
   void apply_();
   void poll_ook_();
+  void watch_edges_(bool on);
+  void on_sweep_(int32_t start_khz, int32_t end_khz, std::string scan_id);
+  void sweep_step_();
+  void sweep_report_(const char *status);
+  void on_watch_(int32_t khz, int32_t seconds, std::string watch_id);
+  void watch_step_(uint32_t now);
+  void watch_report_(const char *status);
   void report_(const char *protocol, const std::string &hex, const Packet *packet);
   std::string setting_(const char *name) const;
 
@@ -130,7 +144,26 @@ class Gateway : public Component {
   volatile uint32_t head_{0};
   volatile uint32_t edge_us_{0};
   uint32_t burst_{0};           // the first edge not yet reported
+  // What the chip can do on this board: on/off keying needs the chip's data pin.
+  uint8_t modes_() const { return this->chip_->modes() & (this->data_pin_ == nullptr ? ~(1 << MODE_OOK) : 0xFF); }
   bool capturing_{false};
+  // channel sweep: the channel being measured (0 = none), the last one, and the rows not yet sent
+  int32_t sweep_khz_{0}, sweep_end_khz_{0};
+  int sweep_rows_{0};
+  std::string sweep_id_, sweep_text_;
+  Tuning sweep_tuning_;
+  // live view: a bin is the strongest and the average of 4 readings 1 ms apart, one bin every 16 ms, 10 to an event
+  bool watch_active_{false}, watch_stop_{false}, parked_{false};
+  int32_t watch_khz_{0};
+  std::string watch_id_, watch_bins_;
+  int watch_count_{0}, watch_readings_{0}, watch_sum_{0}, watch_peak_{0};
+  uint32_t watch_started_{0}, watch_deadline_{0}, watch_t0_{0}, watch_t1_{0}, watch_read_ms_{0}, watch_bin_ms_{0};
+  HighFrequencyLoopRequester watch_fast_;
+  bool gated_{false}, gate_open_{false};   // a chip with a noisy data pin: edges are timed only while a signal is there
+  float level_{-127}, quiet_{-127};        // the last reading, and what the channel reads with nobody sending
+  bool level_fresh_{false};
+  uint8_t hot_run_{0};
+  uint32_t hot_ms_{0}, hot_head_{0}, warm_ms_{0};
 };
 
 }  // namespace esphome::radioha

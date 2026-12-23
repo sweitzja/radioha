@@ -1,20 +1,9 @@
-# Seeed XIAO ESP32-S3 with the SX127x wiring from the Makerfabs receiver sketch.
-# Change the frequency and its allowed range together if building for another radio band.
-substitutions:
-  frequency_mhz: "915"
-  min_mhz: "902"
-  max_mhz: "928"
-  initial_profile: makerfabs
-
+# Seeed XIAO ESP32-S3 with an RFM95W (SX1276, 915 MHz) as a RadioHA gateway. Receive only on the LoRa radio.
+# Everything the radio does is chosen in RadioHA (Gateways > Listen for): this file only says which chip and pins.
+# It also hears RadioHA nodes on ESP-NOW (the Wi-Fi radio) and passes their LoRaWAN frames on.
 esphome:
   name: radioha-makerfabs
   friendly_name: RadioHA Makerfabs
-  includes:
-    - sx127x_spectrum.h
-  on_boot:
-    priority: -100
-    then:
-      - script.execute: tune_lora
 
 esp32:
   board: seeed_xiao_esp32s3
@@ -34,49 +23,6 @@ api:
   encryption:
     key: !secret radioha_makerfabs_api_key
   actions:
-    - action: scan_radio_channels
-      supports_response: status
-      variables:
-        start_khz: int
-        end_khz: int
-        scan_id: string
-      then:
-        - if:
-            condition:
-              lambda: |-
-                return id(radio_ready).state && !id(restart_after_radio_config).is_running() &&
-                    !esphome::radioha::sx127x_watch().running() &&
-                    esphome::radioha::sx127x_spectrum().start(start_khz, end_khz, scan_id, id(tuned_hz));
-            then:
-              - api.respond:
-                  success: true
-            else:
-              - api.respond:
-                  success: false
-    # Live signal level of one channel (esphome.radioha_watch events). khz = 0 stays on the receive frequency and
-    # keeps decoding packets. Any other frequency parks the radio there. seconds = 0 stops the watch.
-    - action: watch_radio_channel
-      supports_response: status
-      variables:
-        khz: int
-        seconds: int
-        watch_id: string
-      then:
-        - if:
-            condition:
-              lambda: |-
-                auto &watch = esphome::radioha::sx127x_watch();
-                if (seconds == 0) return watch.stop(watch_id);
-                return id(radio_ready).state && !id(restart_after_radio_config).is_running() &&
-                    !esphome::radioha::sx127x_spectrum().running() &&
-                    watch.start(*id(lora_radio), khz, seconds, watch_id, id(tuned_hz));
-            then:
-              - api.respond:
-                  success: true
-            else:
-              - api.respond:
-                  success: false
-
     # A LoRaWAN reply for a RadioHA node on ESP-NOW (hex digits of the LoRaWAN frame), sent as a broadcast.
     # RadioHA calls this only to answer a frame this gateway has just heard from a joined or approved node.
     - action: lorawan_link_send
@@ -119,215 +65,19 @@ ota:
   - platform: esphome
     password: !secret radioha_makerfabs_ota_password
 
-preferences:
-  flash_write_interval: 0s
-
-button:
-  - platform: restart
-    id: restart_for_radio_config
+external_components:
+  - source: github://sweitzja/radioha@main   # in a clone of the repository: {type: local, path: components}
+    components: [radioha]
 
 spi:
   clk_pin: GPIO7
   miso_pin: GPIO8
   mosi_pin: GPIO9
 
-select:
-  - platform: template
-    id: radio_protocol
-    name: Radio Protocol
-    entity_category: config
-    optimistic: true
-    options: [makerfabs, esphome_radio]
-    initial_option: ${initial_profile}
-    restore_value: true
-    on_value:
-      - if:
-          condition:
-            lambda: return id(lora_booted);
-          then:
-            - script.execute: restart_after_radio_config
-
-number:
-  - platform: template
-    id: radio_frequency
-    name: Radio Frequency
-    entity_category: config
-    unit_of_measurement: MHz
-    mode: box
-    min_value: ${min_mhz}
-    max_value: ${max_mhz}
-    initial_value: ${frequency_mhz}
-    step: 0.01
-    restore_value: true
-    optimistic: true
-    on_value:
-      - if:
-          condition:
-            lambda: return id(lora_booted);
-          then:
-            - script.execute: restart_after_radio_config
-
-binary_sensor:
-  - platform: template
-    id: radio_ready
-    name: Makerfabs Radio Ready
-    entity_category: diagnostic
-
-globals:
-  - id: lora_booted
-    type: bool
-    restore_value: false
-    initial_value: 'false'
-  - id: tuned_hz
-    type: uint32_t
-    restore_value: false
-    initial_value: '0'
-  - id: lora_esphome_profile
-    type: bool
-    restore_value: false
-    initial_value: 'false'
-
-script:
-  - id: restart_after_radio_config
-    mode: restart
-    then:
-      - lambda: |-
-          auto &scan = esphome::radioha::sx127x_spectrum();
-          if (scan.running()) {
-            const char *status = scan.finish(*id(lora_radio), "cancelled");
-            id(report_spectrum).execute(scan.scan_id, scan.rows, status);
-            scan.rows.clear();
-          }
-          auto &watch = esphome::radioha::sx127x_watch();
-          if (watch.running()) {
-            watch.finish(*id(lora_radio), "cancelled");
-            id(report_watch).execute(watch.watch_id, watch.khz, watch.t0, watch.t1, watch.bins, "cancelled");
-            watch.bins.clear();
-          }
-      - delay: 1s
-      - button.press: restart_for_radio_config
-  - id: report_spectrum
-    mode: parallel
-    parameters:
-      scan: string
-      rows: string
-      status: string
-    then:
-      - homeassistant.event:
-          event: esphome.radioha_spectrum
-          data:
-            gateway: !lambda return App.get_name();
-            radio: sx127x
-            scan: !lambda return scan;
-            rows: !lambda return rows;
-            status: !lambda return status;
-  - id: report_watch
-    mode: parallel
-    parameters:
-      watch: string
-      khz: int
-      t0: int
-      t1: int
-      bins: string
-      status: string
-    then:
-      - homeassistant.event:
-          event: esphome.radioha_watch
-          data:
-            gateway: !lambda return App.get_name();
-            radio: sx127x
-            watch: !lambda return watch;
-            khz: !lambda return std::to_string(khz);
-            t0: !lambda return std::to_string(t0);
-            t1: !lambda return std::to_string(t1);
-            bins: !lambda return bins;
-            status: !lambda return status;
-  - id: tune_lora
-    then:
-      - lambda: |-
-          id(lora_booted) = true;
-          auto &radio = *id(lora_radio);
-          if (radio.is_failed()) {
-            id(radio_ready).publish_state(false);
-            return;
-          }
-          // Snap float MHz to the number entity's 10 kHz increment before converting to Hz.
-          const uint32_t hz = lroundf(id(radio_frequency).state * 100) * 10000;
-          const bool esphome_profile = id(radio_protocol).current_option() == "esphome_radio";
-          if (id(tuned_hz) == hz) return;
-          radio.set_mode_standby();
-          radio.set_frequency(hz);
-          radio.set_sync_value({static_cast<uint8_t>(esphome_profile ? 0x34 : 0x12)});
-          radio.set_coding_rate(esphome_profile ? sx127x::CODING_RATE_4_5 : sx127x::CODING_RATE_4_7);
-          radio.configure();
-          if (radio.is_failed()) {
-            id(radio_ready).publish_state(false);
-            return;
-          }
-          radio.set_mode_rx();
-          id(tuned_hz) = hz;
-          id(lora_esphome_profile) = esphome_profile;
-          id(radio_ready).publish_state(true);
-          ESP_LOGI("radioha_lora", "Makerfabs listening at %u Hz", (unsigned) hz);
-
-interval:
-  - interval: 20ms
-    then:
-      - lambda: |-
-          auto &radio = *id(lora_radio);
-          auto &watch = esphome::radioha::sx127x_watch();
-          if (watch.running()) {
-            if (const char *status = watch.sample(radio)) {
-              if (radio.is_failed()) id(radio_ready).publish_state(false);
-              id(report_watch).execute(watch.watch_id, watch.khz, watch.t0, watch.t1, watch.bins, status);
-              watch.bins.clear();
-            }
-            return;
-          }
-          auto &scan = esphome::radioha::sx127x_spectrum();
-          if (!scan.running()) return;
-          if (const char *status = scan.sample(radio)) {
-            if (radio.is_failed()) id(radio_ready).publish_state(false);
-            id(report_spectrum).execute(scan.scan_id, scan.rows, status);
-            scan.rows.clear();
-          }
-
-sx127x:
-  id: lora_radio
+radioha:
+  chip: sx1276
   cs_pin: GPIO1
   rst_pin: GPIO2
-  # GPIO3 is a strapping pin on the S3. The existing receiver wires DIO0 to it.
-  dio0_pin:
+  dio0_pin:               # packet ready. GPIO3 is a strapping pin on the S3; the receiver board wires DIO0 to it.
     number: GPIO3
     ignore_strapping_warning: true
-  modulation: LORA
-  frequency: ${frequency_mhz}MHz
-  bandwidth: 125_0kHz
-  spreading_factor: 9
-  coding_rate: CR_4_7
-  preamble_size: 8
-  sync_value: 0x12
-  crc_enable: true
-  # Start RX once the saved frequency is applied. No transmit actions.
-  rx_start: false
-  on_packet:
-    - if:
-        condition:
-          lambda: return !esphome::radioha::sx127x_spectrum().running() && !esphome::radioha::sx127x_watch().parked();
-        then:
-          - lambda: |-
-              ESP_LOGD("radioha_lora", "Received %u bytes, RSSI %.1f dBm, SNR %.1f dB",
-                       (unsigned) x.size(), rssi, snr);
-          - homeassistant.event:
-              event: esphome.radioha_packet
-              data:
-                gateway: radioha-makerfabs
-                radio: sx127x
-                protocol: !lambda |-
-                  return std::string(id(lora_esphome_profile) ? "esphome_radio" : "makerfabs");
-                frequency: !lambda return std::to_string(id(tuned_hz));
-                rssi: !lambda return std::to_string(rssi);
-                snr: !lambda return std::to_string(snr);
-                data: !lambda |-
-                  char hex[2 * 255 + 1];
-                  return std::string(format_hex_to(hex, x.data(), x.size()));

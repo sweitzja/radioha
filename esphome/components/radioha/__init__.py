@@ -5,6 +5,7 @@ RadioHA asks of the radio; raw pulses, bytes or LoRa packets go back as esphome.
 """
 from esphome import pins
 import esphome.codegen as cg
+import esphome.final_validate as fv
 from esphome.components import number, select, spi, text
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_MODE, CONF_NAME, ENTITY_CATEGORY_CONFIG
@@ -44,8 +45,6 @@ def validate(config):
         raise cv.Invalid("chip sx1262 needs busy_pin")
     if chip == "sx1262" and "rst_pin" not in config:
         raise cv.Invalid("chip sx1262 needs rst_pin")
-    if "ook" in CHIPS[chip][2] and "data_pin" not in config:
-        raise cv.Invalid(f"chip {chip} needs data_pin (SX127x: DIO2, CC1101: GDO0) to hear on/off keying")
     if chip == "cc1101" and config.get("band", 433) != 433:
         raise cv.Invalid("chip cc1101 is supported on the 433 MHz band only")
     return config
@@ -75,11 +74,28 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+def _final_validate(config):
+    # The sweep and live-view actions are registered by the component itself. ESPHome only builds its action code
+    # when the api: section asks for it, so ask for it here rather than make every board's YAML say so.
+    api_config = fv.full_config.get().get("api")
+    if api_config is not None:
+        api_config["custom_services"] = True
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
 async def to_code(config):
     class_name, define, modes, default_band = CHIPS[config["chip"]]
     band = config.get("band", default_band)
     low, high, start = CC1101_433 if config["chip"] == "cc1101" else BANDS[band]
+    if "data_pin" not in config:      # on/off keying needs the chip's data pin (SX127x: DIO2, CC1101: GDO0)
+        modes = [mode for mode in modes if mode != "ook"]
     cg.add_define(define)
+    # The channel sweep is an action this component registers itself.
+    cg.add_define("USE_API_USER_DEFINED_ACTIONS")
+    cg.add_define("USE_API_CUSTOM_SERVICES")
     cg.add_define("USE_API_HOMEASSISTANT_SERVICES")
 
     chip = cg.new_Pvariable(ID(f"{config[CONF_ID].id}_chip", is_declaration=True, type=ns.class_(class_name)))

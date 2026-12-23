@@ -24,7 +24,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
-from . import acurite, airtime, battery, caseta_groups, esphome_radio, gateway_registry, ha_lorawan, lorawan, lorawan_esphome, lorawan_ota, makerfabs, ook, spectrum, wifi_scan
+from . import acurite, airtime, battery, caseta_groups, esphome_radio, gateway_registry, ha_lorawan, lora, lorawan, lorawan_esphome, lorawan_ota, makerfabs, ook, spectrum, wifi_scan
 from . import fsk
 from . import device_plugins
 from .lorawan_join import LINK_RATE, JoinManager, register_profiles
@@ -61,6 +61,7 @@ PROTOCOLS = {"lorawan": {"label": "LoRaWAN"}, esphome_radio.PROTOCOL: {"label": 
              "wirelesstag": {"label": "WirelessTag", "frequency": 431.0125,
                              "networks": [{"label": "West (431.0125 MHz, sync 2a d1)", "frequency": 431.0125, "sync": "2a d1"},
                                           {"label": "Garage (437.092 MHz, sync 52 97)", "frequency": 437.092, "sync": "52 97"}]}}
+GENERIC_MODES = {fsk.PROTOCOL: fsk, lora.PROTOCOL: lora}    # signal types a generic gateway takes radio settings for
 SYSTEMS = {"lorawan": "LoRaWAN", "makerfabs": "Makerfabs", "lutron_caseta": "Caseta", "wirelesstag": "WirelessTag",
            esphome_radio.PROTOCOL: "ESPHome", acurite.PROTOCOL: "AcuRite"}
 
@@ -108,6 +109,7 @@ class RadioHAHub:
         self._flush_unsub: CALLBACK_TYPE | None = None
         self._save_pending = False
         self._shade_ids: set[str] = set()
+        self._crystal_offsets: dict[str, list[float]] = {}   # gateway -> offsets (ppm) of recent frames on a narrow system
         self._ook_unmatched: dict[str, float] = {}      # gateway -> when its last unmatched pulse train was kept
         self._caseta_groups_by_bridge: dict[str, dict] = {}
         self._caseta_groups: dict[str, dict] = {}
@@ -1224,8 +1226,8 @@ class RadioHAHub:
         if data.get("protocol") == ook.PROTOCOL:
             self._handle_ook_train(data, gateway, hex_data, now, rssi)
             return
-        if data.get("protocol") == fsk.PROTOCOL:
-            self._handle_fsk_payload(data, gateway, hex_data, now, rssi)
+        if data.get("protocol") in (fsk.PROTOCOL, lora.PROTOCOL):
+            self._handle_generic_payload(data, gateway, hex_data, now, rssi)
             return
         try:
             rec = self.tracker.handle(now, gateway, hex_data, rssi, _to_int(data.get("lqi")),
@@ -1261,21 +1263,50 @@ class RadioHAHub:
         except Exception:  # noqa: BLE001 - one bad train must not stop the listener
             _LOGGER.exception("RadioHA could not process a pulse train from %s", gateway)
 
-    def _handle_fsk_payload(self, data: dict, gateway: str, hex_data: str, now: float, rssi: int | None) -> None:
-        """Bytes a generic gateway took after its marker: let the profile it was set to find the messages in them
-        and pass each on as that profile's protocol. Bytes with no valid message (a false lock on noise, a damaged
-        packet) are kept as a raw packet, at most one every few seconds for each gateway."""
+    def _handle_generic_payload(self, data: dict, gateway: str, hex_data: str, now: float, rssi: int | None) -> None:
+        """Bytes (fsk) or a packet (lora) from a generic gateway: let the profile it was set to find the messages in
+        them and pass each on as that profile's protocol. Anything with no valid message (a false lock on noise, a
+        damaged packet, a profile RadioHA does not know) is kept as a raw packet, at most one every few seconds for
+        each gateway."""
+        module = GENERIC_MODES[data["protocol"]]
         common = {"radio": str(data.get("radio") or "radio1"), "frequency": _to_int(data.get("frequency")),
                   "ha_device_id": data.get("device_id")}
         try:
-            found = fsk.messages(str(data.get("profile") or ""), bytes.fromhex(hex_data.replace(" ", "")))
-            for protocol, message in found:
-                self.tracker.handle(now, gateway, message.hex(), rssi, protocol=protocol, **common)
+            profile = str(data.get("profile") or "")
+            found = module.messages(profile, bytes.fromhex(hex_data.replace(" ", "")))
+            for protocol, message, network in found:
+                self.tracker.handle(now, gateway, message.hex(), rssi, protocol=protocol, network=network,
+                                    snr=_to_float(data.get("snr")), **common)
             if not found and now - self._ook_unmatched.get(gateway, 0) >= OOK_UNMATCHED_S:
                 self._ook_unmatched[gateway] = now
-                self.tracker.handle(now, gateway, hex_data, rssi, protocol=fsk.PROTOCOL, **common)
+                self.tracker.handle(now, gateway, hex_data, rssi, protocol=module.PROTOCOL, **common)
+            if found and module.PROFILES.get(profile.partition(".")[0], {}).get("track_offset"):
+                self._track_crystal(gateway, _to_float(data.get("offset")), common["frequency"])
         except Exception:  # noqa: BLE001 - one bad payload must not stop the listener
-            _LOGGER.exception("RadioHA could not process an FSK payload from %s", gateway)
+            _LOGGER.exception("RadioHA could not process a %s payload from %s", module.PROTOCOL, gateway)
+
+    def _track_crystal(self, gateway: str, offset_hz: float | None, frequency: int | None) -> None:
+        """Keep a gateway's Crystal Correction on a narrow system (WirelessTag): every valid frame says how far off
+        the gateway's frequency the sender was. The average over 16 frames is folded in when it is 1.5 ppm or more."""
+        if offset_hz is None or not frequency:
+            return
+        seen = self._crystal_offsets.setdefault(gateway, [])
+        seen.append(offset_hz * 1e6 / frequency)
+        if len(seen) < 16:
+            return
+        average = sum(seen) / len(seen)
+        seen.clear()
+        gw = self.tracker.gateways.get(gateway)
+        entity = self.gateway_config(gw)["entities"].get("correction") if gw else None
+        state = self.hass.states.get(entity) if entity else None
+        current = _to_float(state.state) if state is not None else None
+        if current is None or abs(average) < 1.5:
+            return
+        value = round(max(-200.0, min(200.0, current + 0.7 * average)), 1)
+        _LOGGER.info("RadioHA: %s crystal correction %+.1f -> %+.1f ppm (average offset %+.1f ppm)", gateway, current,
+                     value, average)
+        self.hass.async_create_task(self.hass.services.async_call(
+            "number", "set_value", {"entity_id": entity, "value": value}))
 
     def _on_new_device(self, dev: dict) -> None:
         self._resolve(dev)
@@ -1419,7 +1450,7 @@ class RadioHAHub:
             return
         config = self.gateway_config({"ha_device_id": entity.device_id})
         if "espnow_ready" not in config["entities"] and (
-            not config["configurable"] or not {"sync", "makerfabs_ready"} & config["entities"].keys()
+            not config["configurable"] or not {"sync", "makerfabs_ready", "settings"} & config["entities"].keys()
         ):
             return
         known = next((g for g in self.tracker.gateways.values() if g["ha_device_id"] == entity.device_id), None)
@@ -1533,12 +1564,23 @@ class RadioHAHub:
         # A generic gateway offers signal types ("ook", "fsk"). What it listens for in fsk mode is the profile RadioHA
         # gave it, so report that as its protocol and offer every profile in place of the bare mode.
         out["radio_mode"] = out["protocol"]
-        generic = fsk.PROTOCOL in out["options"] and "settings" in out["entities"]
-        if generic and out["protocol"] == fsk.PROTOCOL:
-            out["protocol"] = fsk.profile_of(out["settings"])
-        out["listen_options"] = [option for option in out["options"] if not (generic and option == fsk.PROTOCOL)]
-        if generic:
-            out["listen_options"] += list(fsk.PROFILES)
+        generic = "settings" in out["entities"] and any(mode in out["options"] for mode in GENERIC_MODES)
+        out["generic"] = generic
+        if not generic:
+            out["listen_options"] = list(out["options"])
+            return out
+        if (module := GENERIC_MODES.get(out["protocol"])) is not None:
+            out["protocol"] = module.profile_of(out["settings"])
+            if detail := getattr(module, "detail_of", lambda _text: None)(out["settings"]):
+                out["sync"] = f"{detail[:2]} {detail[2:]}"       # a WirelessTag network, as the older gateway shows it
+        # Offer every profile of the modes the chip has, where the profile's frequency is one it can tune to.
+        bounds = out["frequency_bounds"] or [0, 1e9]
+        out["listen_options"] = [option for option in out["options"] if option not in GENERIC_MODES and (
+            option != ook.PROTOCOL or bounds[0] <= PROTOCOLS[ook.PROTOCOL]["frequency"] <= bounds[1])]
+        for mode, module in GENERIC_MODES.items():
+            if mode in out["options"]:
+                out["listen_options"] += [profile for profile, spec in module.PROFILES.items()
+                                          if bounds[0] <= spec["frequency"] <= bounds[1]]
         return out
 
     async def async_configure_gateway(self, key: str, protocol: str | None, frequency: float | None,
@@ -1562,13 +1604,15 @@ class RadioHAHub:
         if protocol is not None and config["listen_options"] and protocol not in config["listen_options"]:
             raise ValueError("This gateway does not support the selected system")
         # On a generic gateway an FSK device family is the fsk mode plus that family's radio settings.
-        settings = None
-        if protocol in fsk.PROFILES and protocol not in config["options"]:
-            settings, protocol_option = fsk.settings(protocol), fsk.PROTOCOL
-            if frequency is None and config["protocol"] != protocol:
-                frequency = fsk.PROFILES[protocol]["frequency"]
-        else:
-            protocol_option = protocol
+        # On a generic gateway a device family is a signal type (fsk, lora) plus that family's radio settings.
+        settings, protocol_option = None, protocol
+        family = protocol if protocol is not None else config["protocol"]
+        module = next((module for module in GENERIC_MODES.values() if family in module.PROFILES), None)
+        if config.get("generic") and module is not None and (protocol is not None or sync is not None):
+            detail = (sync or config["sync"] or "").replace(" ", "") or None
+            settings, protocol_option = module.settings(family, detail), module.PROTOCOL
+            if frequency is None and config["protocol"] != family:
+                frequency = module.PROFILES[family]["frequency"]
         if frequency is not None and (bounds := config["frequency_bounds"]):
             if not bounds[0] <= frequency <= bounds[1]:
                 raise ValueError(f"Frequency must be between {bounds[0]:g} and {bounds[1]:g} MHz")
@@ -1634,7 +1678,7 @@ class RadioHAHub:
                 if role not in WIRELESSTAG_ROLES or frequency is None or not 387 <= frequency <= 464:
                     raise ValueError("Choose a gateway role and a valid frequency")
                 network = (sync or "").replace(" ", "").lower()
-                if not re.fullmatch(r"[0-9a-f]{4}", network) or "sync" not in config["entities"]:
+                if not re.fullmatch(r"[0-9a-f]{4}", network) or not ("sync" in config["entities"] or config.get("generic")):
                     raise ValueError("Choose a valid two-byte WirelessTag sync word")
                 setup = {"role": role, "network": network, "frequency": round(frequency, 4),
                          "listening_since": time.time(), "source_removed": False}
@@ -1683,6 +1727,13 @@ class RadioHAHub:
 
     @staticmethod
     def _scan_profile(config: dict) -> dict:
+        if config.get("generic") and (bounds := config["frequency_bounds"]):
+            # A generic gateway sweeps the range it can tune to, with the receive filter it is set to.
+            low, high = bounds
+            start = next((known["start_mhz"] for known in (spectrum.CC1101, spectrum.SX127X)
+                          if low <= known["start_mhz"] < high), math.ceil(low))
+            return {"min_mhz": low, "max_mhz": high, "start_mhz": start, "end_mhz": min(start + 8, math.floor(high)),
+                    "bandwidth_khz": 125 if config["radio_mode"] == lora.PROTOCOL else 58, "rssi_floor": -320}
         return spectrum.SX127X if "makerfabs_ready" in config["entities"] else spectrum.CC1101
 
     @staticmethod
@@ -1729,7 +1780,10 @@ class RadioHAHub:
             config = self.gateway_config(gw)
             profile = self._scan_profile(config)
             first, last = spectrum.scan_range(start, end, profile)
-            if profile is spectrum.SX127X:
+            if config.get("generic"):
+                if config["radio_mode"] is None:
+                    raise ValueError("Connect the gateway before scanning")
+            elif profile is spectrum.SX127X:
                 if config["makerfabs_ready"] != "on" or config["protocol"] is None:
                     raise ValueError("Wait for the LoRa receiver to be ready before scanning")
             elif config["protocol"] is None or _to_int(config["ack_slot"]) != 0:
@@ -1742,7 +1796,7 @@ class RadioHAHub:
                     self._finish_spectrum(key, "timed_out")
 
             self._spectrum_scans[key] = {"id": scan_id, "first": first, "last": last, "seen": set(),
-                                         "rssi_floor": -314 if profile is spectrum.SX127X else -276,
+                                         "rssi_floor": profile.get("rssi_floor", -314 if profile is spectrum.SX127X else -276),
                                          "radio": None, "cancel_timeout": async_call_later(self.hass, 20, timeout)}
             self._spectrum_status[key] = {"id": scan_id, "status": "running", "received": 0,
                                           "total": (last - first) // spectrum.STEP_KHZ + 1,
@@ -1912,7 +1966,7 @@ class RadioHAHub:
             config = self.gateway_config(gw)
             profile = self._scan_profile(config)
             tuned = _to_float(config["frequency"])
-            if config["protocol"] is None or tuned is None:
+            if (config["radio_mode"] if config.get("generic") else config["protocol"]) is None or tuned is None:
                 raise ValueError("Connect the gateway before watching a channel")
             if profile is spectrum.SX127X and config["makerfabs_ready"] != "on":
                 raise ValueError("Wait for the LoRa receiver to be ready before watching a channel")

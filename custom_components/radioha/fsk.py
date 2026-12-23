@@ -76,18 +76,60 @@ def lutron_messages(payload: bytes) -> list[bytes]:
     return out
 
 
+def crc32_bzip2(data: bytes) -> int:
+    """CRC-32/BZIP2 (WirelessTag): polynomial 0x04C11DB7, most significant bit first, start and final XOR all ones."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x04C11DB7 if crc & 0x80000000 else crc << 1) & 0xFFFFFFFF
+    return crc ^ 0xFFFFFFFF
+
+
+def wirelesstag_messages(payload: bytes) -> list[bytes]:
+    """The WirelessTag frame at the start of the bytes after the network's sync word, without its checksum. A frame
+    has no length the radio could use: its end is the first length (3 bytes or more) whose next four bytes are its
+    CRC-32. A run of FF bytes also passes that test and is not a frame."""
+    crc = 0xFFFFFFFF
+    for length in range(1, len(payload) - 3):
+        crc ^= payload[length - 1] << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x04C11DB7 if crc & 0x80000000 else crc << 1) & 0xFFFFFFFF
+        if length >= 3 and crc ^ 0xFFFFFFFF == int.from_bytes(payload[length:length + 4], "big"):
+            return [] if all(byte == 0xFF for byte in payload[:length + 4]) else [payload[:length]]
+    return []
+
+
 # What the radio needs, and how its bytes become messages. "protocol" is the RadioHA decoder the messages go to.
+# "detail" names a setting that differs between installations of the same system (a WirelessTag network's sync
+# word); it travels in the id as "<profile>.<detail>" and is handed to the decoder as the network.
 PROFILES: dict[str, dict] = {
     "lutron_caseta": {"protocol": "lutron_caseta", "frequency": 433.6028, "bitrate": 62500, "deviation": 41260,
                       "bandwidth": 100000, "marker": "fcf7", "bytes": 64, "messages": lutron_messages},
+    # 2-FSK 9600 bit/s, deviation 3.2 kHz, a 58 kHz filter. Tags and hubs send alternating bits, then the network's two
+    # sync bytes. 64 bytes after them hold the longest frame seen (a 53 ms capture).
+    "wirelesstag": {"protocol": "wirelesstag", "frequency": 431.0125, "bitrate": 9600, "deviation": 3200,
+                    "bandwidth": 29000, "marker": "2ad1", "bytes": 64, "messages": wirelesstag_messages,
+                    "afc": 1, "detail": "marker", "track_offset": True},
 }
-RADIO_FIELDS = ("bitrate", "deviation", "bandwidth", "marker", "bytes")
+RADIO_FIELDS = ("bitrate", "deviation", "bandwidth", "marker", "bytes", "afc")
 
 
-def settings(profile_id: str) -> str:
-    """The line a gateway's Radio Settings entity takes for this profile."""
-    profile = PROFILES[profile_id]
-    return " ".join([f"id={profile_id}"] + [f"{field}={profile[field]}" for field in RADIO_FIELDS if field in profile])
+def _split(profile_id: str | None) -> tuple[str, str | None]:
+    base, _, detail = (profile_id or "").partition(".")
+    return base, detail or None
+
+
+def settings(profile_id: str, detail: str | None = None) -> str:
+    """The line a gateway's Radio Settings entity takes for this profile. detail: for WirelessTag, the network's sync
+    word as four hex digits."""
+    profile = dict(PROFILES[profile_id])
+    label = profile_id
+    if detail and profile.get("detail") == "marker":
+        detail = detail.replace(" ", "").lower()
+        profile["marker"] = detail
+        label = f"{profile_id}.{detail}"
+    return " ".join([f"id={label}"] + [f"{field}={profile[field]}" for field in RADIO_FIELDS if field in profile])
 
 
 def profile_of(settings_text: str | None) -> str | None:
@@ -95,17 +137,28 @@ def profile_of(settings_text: str | None) -> str | None:
     for part in (settings_text or "").split():
         name, _, value = part.partition("=")
         if name == "id":
-            return value if value in PROFILES else None
+            base = _split(value)[0]
+            return base if base in PROFILES else None
     return None
 
 
-def messages(profile_id: str | None, payload: bytes) -> list[tuple[str, bytes]]:
-    """(protocol, message) for everything the profile finds in the bytes a gateway forwarded."""
-    profile = PROFILES.get(profile_id or "")
+def detail_of(settings_text: str | None) -> str | None:
+    """The installation detail in a gateway's Radio Settings (a WirelessTag network's sync word), if any."""
+    for part in (settings_text or "").split():
+        name, _, value = part.partition("=")
+        if name == "id":
+            return _split(value)[1]
+    return None
+
+
+def messages(profile_id: str | None, payload: bytes) -> list[tuple[str, bytes, str | None]]:
+    """(protocol, message, network) for everything the profile finds in the bytes a gateway forwarded."""
+    base, detail = _split(profile_id)
+    profile = PROFILES.get(base)
     if profile is None:
         return []
     framer: Callable[[bytes], list[bytes]] = profile["messages"]
-    return [(profile["protocol"], message) for message in framer(payload)]
+    return [(profile["protocol"], message, detail) for message in framer(payload)]
 
 
 def describe(data: bytes) -> dict:

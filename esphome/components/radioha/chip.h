@@ -27,6 +27,7 @@ struct Tuning {
   std::vector<uint8_t> marker;    // the bits to lock onto, 1 to 8 bytes (cc1101: the last 2 are used)
   uint16_t bytes{0};              // how many bytes to take after the marker
   bool invert{false};             // 1 and 0 swapped on the air
+  bool afc{false};                // follow the sender's frequency: for signals narrower than the crystals' error
   // ook
   int floor_dbm{-90};             // weaker than this is not demodulated
   // lora
