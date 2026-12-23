@@ -1,0 +1,40 @@
+# LilyGO T3 V1.6.1 (LoRa32 V2.1, ESP32-PICO-D4, SX1276, 868/915 MHz) as a RadioHA gateway. Receive only.
+# Everything the radio does is chosen in RadioHA (Gateways > Listen for): this file only says which chip and pins.
+esphome:
+  name: radioha-lilygo-915
+  friendly_name: RadioHA LilyGO 915
+
+esp32:
+  board: ttgo-lora32-v21
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret radioha_lilygo915_api_key
+
+ota:
+  - platform: esphome
+    password: !secret radioha_lilygo915_ota_password
+
+external_components:
+  - source: github://sweitzja/radioha@main   # in a clone of the repository: {type: local, path: components}
+    components: [radioha]
+
+spi:
+  clk_pin: GPIO5
+  miso_pin: GPIO19
+  mosi_pin: GPIO27
+
+radioha:
+  chip: sx1276
+  cs_pin: GPIO18
+  rst_pin: GPIO23
+  dio0_pin: GPIO26      # packet ready (optional: without it the chip is asked)
+  data_pin: GPIO32      # DIO2: the demodulated signal, for on/off keying

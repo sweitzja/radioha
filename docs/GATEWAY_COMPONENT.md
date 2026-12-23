@@ -139,6 +139,7 @@ Crystal correction for WirelessTag moved into RadioHA: the gateway reports each 
 | File | Board | Chip |
 | --- | --- | --- |
 | `esphome/radioha-lilygo-433.yaml` | LilyGO T3 V1.6.1, 433 MHz | SX1278 |
+| `esphome/radioha-lilygo-915.yaml` | LilyGO T3 V1.6.1, 868/915 MHz | SX1276 |
 | `esphome/radioha-gateway.yaml` | ESP32-S3 with W5500 Ethernet and an E07-M1101D | CC1101 |
 | `esphome/radioha-makerfabs.yaml` | Seeed XIAO ESP32-S3 with an RFM95W, 915 MHz | SX1276 |
 | `esphome/heltec-v4/radioha-heltec-v4-gateway.yaml` | Heltec WiFi LoRa 32 V4, 915 MHz | SX1262 |

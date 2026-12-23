@@ -489,6 +489,7 @@ What this was built and run on. Other boards with the same chips should work wit
 |---|---|---|---|
 | 433 MHz gateway (on/off keying, FSK) | ESP32-S3 with W5500 Ethernet | CC1101 | [`esphome/radioha-gateway.yaml`](esphome/radioha-gateway.yaml) |
 | 433 MHz gateway (on/off keying, FSK, LoRa) | LilyGO T3 V1.6.1 (LoRa32, 433 MHz) | SX1278 | [`esphome/radioha-lilygo-433.yaml`](esphome/radioha-lilygo-433.yaml) |
+| 915 MHz gateway (LoRa, FSK, on/off keying) | LilyGO T3 V1.6.1 (LoRa32, 868/915 MHz) | SX1276 | [`esphome/radioha-lilygo-915.yaml`](esphome/radioha-lilygo-915.yaml) |
 | 915 MHz gateway (LoRa, FSK) | Seeed XIAO ESP32-S3 | RFM95W (SX1276) | [`esphome/radioha-makerfabs.yaml`](esphome/radioha-makerfabs.yaml) |
 | 915 MHz gateway (LoRa). Built, not yet run on the board. | Heltec WiFi LoRa 32 V4 | SX1262 | [`esphome/heltec-v4/radioha-heltec-v4-gateway.yaml`](esphome/heltec-v4/radioha-heltec-v4-gateway.yaml) |
 | LoRaWAN gateway | LilyGO T-SX1302 | SX1302, 8 channels | Not here: any gateway running the Semtech UDP packet forwarder |
