@@ -522,7 +522,7 @@ function harvest(key, re) {
 async function write(cmd) {
   try {
     if (!writer) writer = port.writable.getWriter();
-    const bytes = enc(cmd + " \r\n");        // trailing space before CRLF — required by the parser
+    const bytes = enc.encode(cmd + " \r\n"); // trailing space before CRLF — required by the parser
     await writer.write(bytes);
     const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
     if (cmd === "ATE enter") knocks++;
