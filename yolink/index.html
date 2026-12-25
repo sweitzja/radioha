@@ -56,6 +56,11 @@
              border: 2px solid #1a7f37; border-radius: 10px; background: rgba(26,127,55,.10);
              color: #137a32; font-weight: 700; font-size: 16px; }
   .donebox.show { display: flex; }
+  #ha-handoff { margin: 10px 0 4px; }
+  .habtn { font-weight: 800; font-size: 15px; padding: 11px 18px; border-radius: 10px;
+           background: var(--accent); color: #fff; border: none; cursor: pointer; }
+  .hamsg { display: block; margin-top: 8px; color: #137a32; font-weight: 600; }
+  .disclaimer { margin-top: 10px; font-size: 11px; color: var(--muted); line-height: 1.45; }
   .donebox .check { display: inline-flex; align-items: center; justify-content: center;
                     width: 30px; height: 30px; border-radius: 50%; background: #1a7f37;
                     color: #fff; font-size: 18px; flex: none; }
@@ -183,6 +188,15 @@
     </span>
   </div>
 
+  <!-- Hand-off to RadioHA: only shown when launched from HA with ?ha=1 -->
+  <div id="ha-handoff" hidden>
+    <button type="button" id="copyCfg" class="habtn">📋 Copy YoLink-Compatible config</button>
+    <span id="copyCfgMsg" class="hamsg" hidden>✓ Copied — switch to Home Assistant and paste it into “Add a YoLink-Compatible device”.</span>
+    <p class="disclaimer">“YoLink Compatible” refers to radio interoperability only. YoLink® is a trademark of
+      YoSmart,&nbsp;Inc.; RadioHA is not affiliated with, endorsed by, or certified by YoSmart. These are
+      your own device keys, read from your own hardware.</p>
+  </div>
+
   <!-- 3. Results -->
   <h2>3 · Keys</h2>
   <div class="results">
@@ -286,6 +300,28 @@ const diag = {};   // live map of [key:value] diagnostics parsed from the consol
 
 // ---- Web Serial support detection ----------------------------------------
 const WEB_SERIAL_OK = ("serial" in navigator) && typeof navigator.serial.requestPort === "function";
+
+// RadioHA hand-off: when opened as .../yolink/?ha=1 we show a "Copy config" button
+// that puts a JSON packet on the clipboard for pasting into the Home Assistant panel.
+const HA_MODE = new URLSearchParams(location.search).has("ha");
+function buildHaConfig() {
+  return {
+    radioha: "yolink-compatible", v: 1,
+    dev_eui: got.deveui || "", app_eui: got.appeui || "", app_key: got.appkey || "",
+    device_type: diag["device type"] || diag["type"] || "",
+    uuid: diag.uuid || "", ver: diag.ver || "",
+  };
+}
+document.getElementById("copyCfg")?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(buildHaConfig()));
+    document.getElementById("copyCfgMsg").hidden = false;
+    log("Config copied to clipboard (AppKey redacted here) — paste it into Home Assistant.");
+  } catch (e) {
+    log("Clipboard copy failed: " + e.message);
+    alert("Could not copy to clipboard: " + e.message + "\nYou can still read the keys above.");
+  }
+});
 (function detectSupport() {
   const compat = $("compat");
   if (!WEB_SERIAL_OK) {
@@ -657,6 +693,7 @@ function finish() {
   log("ALL THREE CAPTURED.");
   $("status").textContent = "Done — keys retrieved. Now power-cycle the sensor (batteries out ~10 s) to leave ATE mode.";
   $("donebox").classList.add("show");
+  if (HA_MODE) { $("ha-handoff").hidden = false; }
   log("Reminder: power-cycle the sensor (batteries out ~10 s) to exit ATE mode — it stays awake otherwise.");
   activate("read");
   document.querySelectorAll("#steps li").forEach((li) => li.className = "done");
