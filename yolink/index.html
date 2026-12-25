@@ -137,7 +137,7 @@
         <option value="38400">38400</option>
         <option value="9600">9600</option>
       </select>
-      <span id="portState" class="pill">no port</span>
+      <span id="portState" class="pill">Select a Port</span>
     </div>
     <div class="hint">The browser shows its own OS port chooser (where you see the <b>COM number</b>, e.g. COM16). For privacy the browser doesn't pass that number to the page, so below we show everything it <i>does</i> expose. On these YL09 devices the console is <b>57600&nbsp;8N1</b>.</div>
     <div class="portinfo" id="portinfo" style="display:none">
@@ -640,7 +640,7 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 // The tool never touches your serial ports until you explicitly click
 // "Select COM port…" and pick one, so nothing about your machine is read on load.
 if ("serial" in navigator && navigator.serial.addEventListener) {
-  navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "no port"; $("portState").className = "pill"; $("choose").textContent = "Select COM port…"; $("start").disabled = true; $("portinfo").style.display = "none"; } });
+  navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "Select a Port"; $("portState").className = "pill"; $("choose").textContent = "Select COM port…"; $("start").disabled = true; $("portinfo").style.display = "none"; } });
 }
 activate("port");
 </script>
