@@ -636,12 +636,18 @@ document.querySelectorAll(".copy").forEach((b) => {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// init — silently reconnect if exactly one port was granted before
+// init — re-select (NOT re-open) a previously-granted adapter. Web Serial keeps
+// the permission grant across page loads; the connection itself was closed when
+// the page closed. This just saves you clicking "Select COM port…" again.
 (async () => {
   try {
     if (!("serial" in navigator)) return;
     const ports = await navigator.serial.getPorts();
-    if (ports.length === 1) await usePort(ports[0]);
+    if (ports.length === 1) {
+      await usePort(ports[0]);
+      $("status").textContent = "Reconnected to a remembered adapter (Chrome keeps the permission) — the port is NOT open yet. Press Start to open it.";
+      log("Re-selected a previously-granted adapter. Permission persists across page loads; the port is closed until you press Start.");
+    }
   } catch (e) {}
 })();
 if ("serial" in navigator && navigator.serial.addEventListener) {
