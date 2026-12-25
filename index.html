@@ -375,6 +375,7 @@ async function start() {
 function powerCycleCountdown() {
   activate("power");
   $("count").style.display = "";
+  $("count").style.fontSize = "";
   let n = 10;
   $("count").textContent = n;
   $("status").textContent = "Remove the sensor's batteries now…";
@@ -385,8 +386,9 @@ function powerCycleCountdown() {
       $("status").textContent = "Batteries out — wait… then replace (or tap RST pin 5 → GND).";
     } else {
       clearInterval(countTimer); countTimer = null;
-      $("count").textContent = "▶";
-      $("status").textContent = "Replace the batteries now (or tap RST pin 5 → GND). Listening for the boot banner…";
+      $("count").textContent = "Listening…";
+      $("count").style.fontSize = "26px";
+      $("status").textContent = "Replace the batteries now (or tap RST pin 5 → GND). Waiting for the boot banner…";
       phase = "armed";
       activate("boot");
       log("Armed: waiting for 'ATE enter init' banner.");
