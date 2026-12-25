@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>YL09 (YoLink) LoRaWAN key retriever (Web Serial)</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1c2128; --muted: #656d76; --line: #d0d7de;
+    --card: #f6f8fa; --accent: #0969da; --accent-fg: #ffffff;
+    --ok: #1a7f37; --warn: #9a6700; --warnbg: #fff8c5; --err: #cf222e;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --line: #30363d;
+      --card: #161b22; --accent: #2f81f7; --accent-fg: #ffffff;
+      --ok: #3fb950; --warn: #d29922; --warnbg: #2d2200; --err: #f85149;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 24px 18px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 28px 0 10px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--fg);
+    padding: 9px 16px;
+  }
+  button.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  select { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  .pill { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.live { color: var(--ok); border-color: var(--ok); }
+  .pill.busy { color: var(--warn); border-color: var(--warn); }
+  .warnbox { background: var(--warnbg); border: 1px solid var(--warn); color: var(--fg); border-radius: 10px; padding: 12px 14px; margin: 0 0 18px; font-size: 14px; }
+  .compatbox { border-radius: 10px; padding: 10px 14px; margin: 0 0 18px; font-size: 14px; font-weight: 600; border: 1px solid var(--line); }
+  .compatbox.ok { color: var(--ok); border-color: var(--ok); }
+  .compatbox.no { color: var(--warn); border-color: var(--warn); }
+  .carebox { background: transparent; border: 1px solid var(--err); color: var(--fg); border-radius: 10px; padding: 12px 14px; margin: 14px 0 0; font-size: 13.5px; }
+  .carebox b { color: var(--err); }
+  table.wire { border-collapse: collapse; margin: 10px 0 8px; width: 100%; font-size: 13.5px; }
+  table.wire th, table.wire td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.wire th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  table.wire td:first-child { font-family: var(--mono); white-space: nowrap; font-weight: 600; }
+  table.wire td.skip { color: var(--muted); font-weight: 400; }
+  ol.steps { margin: 6px 0 0; padding-left: 22px; }
+  ol.steps li { margin: 4px 0; color: var(--muted); }
+  ol.steps li.active { color: var(--fg); font-weight: 600; }
+  ol.steps li.done { color: var(--ok); }
+  .status { margin: 14px 0 6px; font-weight: 600; min-height: 22px; }
+  .bar { height: 8px; background: var(--line); border-radius: 999px; overflow: hidden; margin: 8px 0 2px; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+  .count { font-size: 46px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 6px 0; letter-spacing: .02em; }
+  .results { display: grid; gap: 10px; }
+  .kv { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kv .lbl { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .kv .val { font-family: var(--mono); font-size: 16px; word-break: break-all; margin-top: 6px; min-height: 22px; color: var(--muted); }
+  .kv.got .val { color: var(--fg); }
+  .kv.got { border-color: var(--ok); }
+  .copy { font-size: 12px; padding: 3px 9px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  pre.log { font-family: var(--mono); font-size: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px; max-height: 240px; overflow: auto; white-space: pre-wrap; margin: 8px 0 0; }
+  .foot { color: var(--muted); font-size: 12.5px; margin-top: 28px; border-top: 1px solid var(--line); padding-top: 14px; }
+  code { font-family: var(--mono); background: var(--card); padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>YL09 (YoLink) LoRaWAN key retriever</h1>
+  <p class="sub">Reads <b>DevEUI</b>, <b>AppEUI</b> and <b>AppKey</b> directly from the sensor's factory
+  ATE console over USB&nbsp;serial. It runs entirely in your browser — <b>these secure elements never leave
+  your computer</b>: no server, no upload, no network of any kind.</p>
+  <p class="sub" style="margin-top:-12px">Tested on some <b>YL09-based</b> YoLink devices (the YL09 SiP is an
+  STM32L0&nbsp;+&nbsp;Semtech&nbsp;SX127x). Other YL09 models may use the same factory console; your results may vary.</p>
+
+  <div id="incompat" class="warnbox" style="display:none">
+    <b>This browser can't use Web Serial.</b> Open this page in <b>Chrome or Edge</b> (desktop), served over
+    <b>https://</b> or from <code>localhost</code> / a local file. Firefox and Safari don't support the Web Serial API.
+  </div>
+  <div id="compat" class="compatbox" style="display:none"></div>
+
+  <div class="warnbox">
+    <b>Wiring — YoLink 5-pin header → 3.3&nbsp;V USB-serial (FTDI) adapter:</b>
+    <table class="wire">
+      <thead><tr><th>YoLink header</th><th>Connect to</th></tr></thead>
+      <tbody>
+        <tr><td class="skip">Pin 1</td><td class="skip">the <b>square</b> pad — this marks pin&nbsp;1. Leave it unconnected; do <b>not</b> wire pin&nbsp;1.</td></tr>
+        <tr><td>Pin 2</td><td>adapter <b>RX</b></td></tr>
+        <tr><td>Pin 3</td><td>adapter <b>TX</b></td></tr>
+        <tr><td>GND</td><td>adapter <b>GND</b></td></tr>
+        <tr><td>RST</td><td>briefly to <b>GND</b> when you're ready to reboot &nbsp;<i>(or just remove &amp; replace the batteries instead)</i></td></tr>
+      </tbody>
+    </table>
+    Power the sensor from its <b>own battery</b> — do <b>not</b> back-power it from the adapter. <b>3.3&nbsp;V logic
+    only</b> (never 5&nbsp;V). This tool is <b>read-only</b>: it sends only <code>ATE enter</code> and
+    <code>ATE get …</code> — never a key-set or erase command.
+  </div>
+
+  <!-- 1. Port -->
+  <h2>1 · Serial port</h2>
+  <div class="card">
+    <div class="row">
+      <select id="portList" title="Previously allowed ports"><option value="">— no port selected —</option></select>
+      <button id="choose">Select COM port…</button>
+      <select id="baud" title="Baud rate">
+        <option value="57600" selected>57600 baud (YL09 default)</option>
+        <option value="115200">115200</option>
+        <option value="38400">38400</option>
+        <option value="9600">9600</option>
+      </select>
+      <span id="portState" class="pill">no port</span>
+    </div>
+    <div class="hint">The browser shows its own port chooser. On these YL09 devices the console is <b>57600&nbsp;8N1</b>.</div>
+  </div>
+
+  <!-- 2. Run -->
+  <h2>2 · Retrieve</h2>
+  <div class="card">
+    <div class="row">
+      <button id="start" class="primary" disabled>Start</button>
+      <button id="stop" disabled>Stop</button>
+      <span id="run" class="pill">idle</span>
+    </div>
+
+    <ol class="steps" id="steps">
+      <li data-k="port">Select the serial port above</li>
+      <li data-k="arm">Press <b>Start</b> — the tool begins listening</li>
+      <li data-k="power">Remove the batteries, wait ~10&nbsp;s, then replace them &nbsp;<i>(or briefly tap RST pin&nbsp;5 → GND)</i></li>
+      <li data-k="boot">Wait for the <code>ATE enter init</code> boot banner</li>
+      <li data-k="read">Keys are read in the ~20&nbsp;s console window</li>
+    </ol>
+
+    <div class="status" id="status">Idle.</div>
+    <div class="count" id="count" style="display:none">10</div>
+    <div class="bar"><i id="prog"></i></div>
+    <div class="hint" id="progtxt">0 of 3 read</div>
+  </div>
+
+  <!-- 3. Results -->
+  <h2>3 · Keys</h2>
+  <div class="results">
+    <div class="kv" id="kv-deveui">
+      <div class="lbl"><span>DevEUI</span><button class="copy" data-copy="deveui" disabled>Copy</button></div>
+      <div class="val" id="v-deveui">—</div>
+    </div>
+    <div class="kv" id="kv-appeui">
+      <div class="lbl"><span>AppEUI / JoinEUI</span><button class="copy" data-copy="appeui" disabled>Copy</button></div>
+      <div class="val" id="v-appeui">—</div>
+    </div>
+    <div class="kv" id="kv-appkey">
+      <div class="lbl"><span>AppKey</span><button class="copy" data-copy="appkey" disabled>Copy</button></div>
+      <div class="val" id="v-appkey">—</div>
+      <div class="hint">For YoLink ABP this one value is <b>both</b> the NwkSKey and the AppSKey. Keep it secret.</div>
+    </div>
+  </div>
+
+  <div class="carebox">
+    <b>Treat these as secrets.</b> These are the device's secure elements. <b>Anyone who has them can talk to
+    your device</b> — impersonate it, decrypt and forge its traffic, or hijack it. Store them somewhere safe,
+    don't paste them into web pages or share them, and never commit them to a public repository.
+  </div>
+
+  <details>
+    <summary>Raw serial log</summary>
+    <pre class="log" id="log"></pre>
+  </details>
+
+  <p class="foot">
+    Read-only factory-console reader for hardware you own, for local interoperability. The keys are shown only
+    on this screen and <b>never leave your computer</b> — there is no server and no network request anywhere in
+    this page.
+  </p>
+
+  <h2>Legal</h2>
+  <p class="foot" style="margin-top:0">
+    This is an independent tool for <b>interoperating with hardware you own</b>. It is not a YoLink product and is
+    <b>not affiliated with, authorized, sponsored, or endorsed by</b> YoSmart,&nbsp;Inc., STMicroelectronics,
+    Semtech, or the LoRa&nbsp;Alliance.
+    <br><br>
+    <b>Trademarks.</b> “YoLink” and “YoSmart” are trademarks of <b>YoSmart,&nbsp;Inc.</b>; “STM32” of
+    <b>STMicroelectronics</b>; “SX127x”/“SX1276” and “LoRa” of <b>Semtech&nbsp;Corporation</b>; “LoRaWAN” of the
+    <b>LoRa&nbsp;Alliance</b>. All other marks are the property of their respective owners. These names are used
+    here <b>nominatively</b> — only to identify the hardware and standards involved and to enable interoperability.
+    They are <b>not our trademarks</b>, and no ownership, affiliation, or endorsement is claimed or implied.
+    <br><br>
+    <b>No secrets or firmware are distributed.</b> This page contains no device keys, session keys, API tokens, or
+    vendor firmware. It only reads values out of a device you physically possess, over that device's own factory
+    console, and displays them to you locally.
+    <br><br>
+    <b>No warranty.</b> Provided <b>“as is,” without warranty of any kind</b>. Opening a sensor and attaching wiring
+    may <b>void its warranty</b> and can <b>damage</b> the device. You are solely responsible for how you use this
+    tool and for complying with all applicable laws and radio regulations. The authors accept no liability for any
+    damage, data loss, or other consequence. Intended only for owners accessing <b>their own</b> devices — never to
+    access devices you do not own.
+  </p>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+let port = null, reader = null, writer = null;
+let keepReading = false, buf = "", running = false, phase = "idle";
+const got = { deveui: null, appeui: null, appkey: null };
+let seqTimer = null, countTimer = null;
+
+// ---- Web Serial support detection ----------------------------------------
+const WEB_SERIAL_OK = ("serial" in navigator) && typeof navigator.serial.requestPort === "function";
+(function detectSupport() {
+  const compat = $("compat");
+  if (!WEB_SERIAL_OK) {
+    $("incompat").style.display = "";
+    $("choose").disabled = true;
+    return;
+  }
+  compat.style.display = "";
+  if (!window.isSecureContext) {
+    compat.className = "compatbox no";
+    compat.textContent = "⚠ Web Serial needs a secure context. Load this page over https:// (e.g. GitHub Pages) or from localhost / a local file — the Start button will be blocked otherwise.";
+    $("choose").disabled = true;
+    return;
+  }
+  compat.className = "compatbox ok";
+  compat.textContent = "✓ This browser supports Web Serial — you're ready. Connect the FTDI and select the COM port below.";
+})();
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $("log").textContent += `[${t}] ${msg}\n`;
+  $("log").scrollTop = $("log").scrollHeight;
+}
+function setRun(text, cls) {
+  const el = $("run"); el.textContent = text;
+  el.className = "pill" + (cls ? " " + cls : "");
+}
+function setStep(key, cls) {
+  document.querySelectorAll("#steps li").forEach((li) => {
+    if (li.dataset.k === key) li.className = cls || "";
+  });
+}
+function activate(key) {
+  const order = ["port", "arm", "power", "boot", "read"];
+  const i = order.indexOf(key);
+  document.querySelectorAll("#steps li").forEach((li) => {
+    const j = order.indexOf(li.dataset.k);
+    li.className = j < i ? "done" : (j === i ? "active" : "");
+  });
+}
+function progress() {
+  const n = ["deveui", "appeui", "appkey"].filter((k) => got[k]).length;
+  $("prog").style.width = (n / 3 * 100) + "%";
+  $("progtxt").textContent = `${n} of 3 read`;
+  return n;
+}
+
+// ---- port selection -------------------------------------------------------
+async function refreshPorts() {
+  if (!("serial" in navigator)) return;
+  const ports = await navigator.serial.getPorts();
+  const sel = $("portList");
+  sel.innerHTML = '<option value="">— no port selected —</option>';
+  ports.forEach((p, i) => {
+    const info = p.getInfo ? p.getInfo() : {};
+    const id = (info.usbVendorId != null)
+      ? ` (VID:${info.usbVendorId.toString(16).padStart(4,"0")} PID:${(info.usbProductId||0).toString(16).padStart(4,"0")})`
+      : "";
+    const opt = document.createElement("option");
+    opt.value = String(i); opt.textContent = `Port ${i + 1}${id}`;
+    sel.appendChild(opt);
+  });
+  if (port) {
+    const idx = ports.indexOf(port);
+    if (idx >= 0) sel.value = String(idx);
+  }
+  return ports;
+}
+async function usePort(p) {
+  port = p;
+  const info = p.getInfo ? p.getInfo() : {};
+  const id = (info.usbVendorId != null) ? `VID:${info.usbVendorId.toString(16)} PID:${(info.usbProductId||0).toString(16)}` : "selected";
+  $("portState").textContent = id;
+  $("portState").className = "pill live";
+  $("start").disabled = false;
+  activate("arm");
+  log("Port selected (" + id + ").");
+}
+$("choose").onclick = async () => {
+  try {
+    const p = await navigator.serial.requestPort();
+    await refreshPorts();
+    await usePort(p);
+  } catch (e) { log("Port selection cancelled."); }
+};
+$("portList").onchange = async (e) => {
+  const v = e.target.value;
+  if (v === "") return;
+  const ports = await navigator.serial.getPorts();
+  const p = ports[Number(v)];
+  if (p) await usePort(p);
+};
+
+// ---- the run --------------------------------------------------------------
+$("start").onclick = start;
+$("stop").onclick = () => stop("Stopped.");
+
+async function start() {
+  if (!port) return;
+  got.deveui = got.appeui = got.appkey = null;
+  buf = "";
+  ["deveui", "appeui", "appkey"].forEach((k) => {
+    $("v-" + k).textContent = "—";
+    $("kv-" + k).className = "kv";
+    document.querySelector(`[data-copy="${k}"]`).disabled = true;
+  });
+  progress();
+
+  const baud = Number($("baud").value);
+  try {
+    await port.open({ baudRate: baud, dataBits: 8, parity: "none", stopBits: 1, flowControl: "none" });
+  } catch (e) {
+    $("status").textContent = "Could not open port: " + e.message + " (is another program using it?)";
+    log("open() failed: " + e.message);
+    return;
+  }
+  running = true; phase = "countdown";
+  $("start").disabled = true; $("stop").disabled = false; $("choose").disabled = true;
+  setRun("listening", "busy");
+  log("Port opened @ " + baud + " 8N1.");
+  readLoop();           // start reading immediately
+  powerCycleCountdown(); // guide the battery pull
+}
+
+function powerCycleCountdown() {
+  activate("power");
+  $("count").style.display = "";
+  let n = 10;
+  $("count").textContent = n;
+  $("status").textContent = "Remove the sensor's batteries now…";
+  countTimer = setInterval(() => {
+    n--;
+    if (n > 0) {
+      $("count").textContent = n;
+      $("status").textContent = "Batteries out — wait… then replace (or tap RST pin 5 → GND).";
+    } else {
+      clearInterval(countTimer); countTimer = null;
+      $("count").textContent = "▶";
+      $("status").textContent = "Replace the batteries now (or tap RST pin 5 → GND). Listening for the boot banner…";
+      phase = "armed";
+      activate("boot");
+      log("Armed: waiting for 'ATE enter init' banner.");
+    }
+  }, 1000);
+}
+
+async function readLoop() {
+  try {
+    reader = port.readable.getReader();
+    keepReading = true;
+    while (keepReading) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length) {
+        const s = dec.decode(value, { stream: true });
+        buf += s;
+        if (buf.length > 4000) buf = buf.slice(-2000);
+        const printable = s.replace(/[^\x20-\x7e]/g, ".");
+        if (printable.trim()) log("RX " + printable);
+        scan();
+      }
+    }
+  } catch (e) {
+    if (running) log("read error: " + e.message);
+  } finally {
+    try { reader && reader.releaseLock(); } catch (e) {}
+  }
+}
+
+function scan() {
+  // banner → fire the read sequence (only after countdown)
+  if (phase === "armed" && /enter\s+init|ate\s+enter/i.test(buf)) {
+    phase = "reading";
+    activate("read");
+    $("count").style.display = "none";
+    $("status").textContent = "Sensor booted — reading keys (≈20 s window)…";
+    log(">>> banner seen, sending read sequence");
+    runSequence();
+  }
+  // parse any values present in the buffer
+  harvest("deveui", /deveui\s*[:=]\s*([0-9a-fA-F]{16})/i);
+  harvest("appeui", /appeui\s*[:=]\s*([0-9a-fA-F]{16})/i);
+  harvest("appkey", /appkey\s*[:=]\s*([0-9a-fA-F]{32})/i);
+
+  const n = progress();
+  if (n === 3 && running) finish();
+}
+
+function harvest(key, re) {
+  if (got[key]) return;
+  const m = buf.match(re);
+  if (m) {
+    got[key] = m[1].toUpperCase();
+    $("v-" + key).textContent = got[key];
+    $("kv-" + key).className = "kv got";
+    const btn = document.querySelector(`[data-copy="${key}"]`);
+    btn.disabled = false;
+    log("✔ " + key + " = " + (key === "appkey" ? got[key].slice(0, 6) + "… (hidden in log)" : got[key]));
+  }
+}
+
+async function write(cmd) {
+  if (!writer) writer = port.writable.getWriter();
+  await writer.write(enc(cmd + " \r\n"));   // trailing space before CRLF — required by the parser
+  log("TX " + cmd);
+}
+
+async function runSequence() {
+  // READ-ONLY commands only.
+  const steps = ["ATE enter", "ATE get deveui", "ATE get appeui", "ATE get appkey"];
+  const fire = async () => {
+    for (const c of steps) {
+      if (!running) return;
+      // skip gets we already have
+      if (c.startsWith("ATE get ")) {
+        const k = c.split(" ").pop();
+        if (got[k]) continue;
+      }
+      await write(c);
+      await sleep(600);
+    }
+  };
+  await fire();
+  // one retry pass for anything still missing, while the window is open
+  seqTimer = setTimeout(async () => {
+    if (running && progress() < 3) {
+      log("retry: re-requesting missing values");
+      await fire();
+    }
+  }, 2500);
+}
+
+function finish() {
+  log("ALL THREE CAPTURED.");
+  $("status").textContent = "Done — DevEUI, AppEUI and AppKey retrieved.";
+  activate("read");
+  document.querySelectorAll("#steps li").forEach((li) => li.className = "done");
+  setRun("done", "live");
+  stop(null, true);
+}
+
+async function stop(msg, keepResults) {
+  running = false; keepReading = false; phase = "idle";
+  if (countTimer) { clearInterval(countTimer); countTimer = null; }
+  if (seqTimer) { clearTimeout(seqTimer); seqTimer = null; }
+  $("count").style.display = "none";
+  try { reader && await reader.cancel(); } catch (e) {}
+  try { writer && writer.releaseLock(); } catch (e) {} writer = null;
+  try { if (port && port.readable) await port.close(); } catch (e) {}
+  $("start").disabled = !port; $("stop").disabled = true; $("choose").disabled = false;
+  if (!keepResults) { setRun("idle"); }
+  if (msg) { $("status").textContent = msg; log(msg); }
+}
+
+// copy buttons
+document.querySelectorAll(".copy").forEach((b) => {
+  b.onclick = async () => {
+    const k = b.dataset.copy;
+    if (!got[k]) return;
+    try { await navigator.clipboard.writeText(got[k]); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1200); }
+    catch (e) { log("clipboard blocked: " + e.message); }
+  };
+});
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// init
+refreshPorts();
+if ("serial" in navigator && navigator.serial.addEventListener) {
+  navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "no port"; $("portState").className = "pill"; $("start").disabled = true; } });
+}
+activate("port");
+</script>
+</body>
+</html>
