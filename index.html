@@ -51,6 +51,13 @@
   table.wire th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
   table.wire td:first-child { font-family: var(--mono); white-space: nowrap; font-weight: 600; }
   table.wire td.skip { color: var(--muted); font-weight: 400; }
+  button.danger { background: var(--err); color: #fff; border-color: transparent; }
+  .modalbg { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 100; }
+  .modalbg.show { display: flex; }
+  .modal { background: var(--bg); border: 2px solid var(--err); border-radius: 12px; max-width: 540px; width: 100%; padding: 22px 22px 18px; box-shadow: 0 12px 48px rgba(0,0,0,.45); }
+  .modal h3 { margin: 0 0 12px; color: var(--err); font-size: 18px; }
+  .modal p { font-size: 14px; margin: 0 0 11px; }
+  .modal .row { justify-content: flex-end; margin-top: 18px; gap: 10px; }
   ol.steps { margin: 6px 0 0; padding-left: 22px; }
   ol.steps li { margin: 4px 0; color: var(--muted); }
   ol.steps li.active { color: var(--fg); font-weight: 600; }
@@ -205,6 +212,23 @@
   </p>
 </div>
 
+<div class="modalbg" id="agree" role="dialog" aria-modal="true" aria-labelledby="agreeTitle">
+  <div class="modal">
+    <h3 id="agreeTitle">⚠ Read this before you continue</h3>
+    <p>This tool opens your sensor's <b>factory console</b> and reads its <b>secure keys</b>. Using it means
+    opening the device and attaching wiring, which <b>may permanently damage it</b> and will likely
+    <b>void its warranty</b>.</p>
+    <p>The values it reveals are <b>secrets</b> — anyone who has them can talk to, impersonate, or decrypt your
+    device.</p>
+    <p>By continuing you confirm that you <b>own this device</b>, that you <b>understand and accept these
+    risks</b>, and that you have <b>read and agree to the legal terms at the bottom of this page</b>.</p>
+    <div class="row">
+      <button id="agreeQuit">Quit</button>
+      <button id="agreeGo" class="danger">I understand — continue</button>
+    </div>
+  </div>
+</div>
+
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -312,7 +336,13 @@ $("portList").onchange = async (e) => {
 };
 
 // ---- the run --------------------------------------------------------------
-$("start").onclick = start;
+// Start always goes through the risk/legal confirmation modal first.
+function closeAgree() { $("agree").classList.remove("show"); }
+$("start").onclick = () => { if (port) $("agree").classList.add("show"); };
+$("agreeQuit").onclick = closeAgree;
+$("agreeGo").onclick = () => { closeAgree(); start(); };
+$("agree").addEventListener("click", (e) => { if (e.target === $("agree")) closeAgree(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("agree").classList.contains("show")) closeAgree(); });
 $("stop").onclick = () => stop("Stopped.");
 
 async function start() {
