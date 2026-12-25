@@ -201,6 +201,13 @@
     </div>
   </div>
 
+  <!-- Diagnostics (read-only ATE get …, firmware-derived) -->
+  <h2>Diagnostics</h2>
+  <div class="portinfo" id="diaglist">
+    <div><span class="k">Device diagnostics</span><span class="v" id="diag-empty">read together with the keys…</span></div>
+  </div>
+  <div class="hint">Read-only: <code>uuid</code>, <code>ver</code>, <code>volt</code>, <code>db</code>, <code>device&nbsp;type</code> (plus anything else the console reports). Pulled automatically in the same ATE session as the keys.</div>
+
   <div class="carebox">
     <b>Treat these as secrets.</b> These are the device's secure elements. <b>Anyone who has them can talk to
     your device</b> — impersonate it, decrypt and forge its traffic, or hijack it. Store them somewhere safe,
@@ -274,7 +281,8 @@ let port = null, reader = null, writer = null;
 let keepReading = false, buf = "", running = false, phase = "idle";
 const got = { deveui: null, appeui: null, appkey: null };
 let seqTimer = null, countTimer = null, enterTimer = null, diagTimer = null, sigTimer = null;
-let rxTotal = 0, knocks = 0;
+let rxTotal = 0, knocks = 0, seqDone = false;
+const diag = {};   // live map of [key:value] diagnostics parsed from the console
 
 // ---- Web Serial support detection ----------------------------------------
 const WEB_SERIAL_OK = ("serial" in navigator) && typeof navigator.serial.requestPort === "function";
@@ -409,7 +417,9 @@ $("clearlog").onclick = () => { $("log").textContent = ""; };
 async function start() {
   if (!port) return;
   got.deveui = got.appeui = got.appkey = null;
-  buf = ""; rxTotal = 0; knocks = 0;
+  buf = ""; rxTotal = 0; knocks = 0; seqDone = false;
+  for (const k in diag) delete diag[k];
+  renderDiag();
   $("donebox").classList.remove("show");
   ["deveui", "appeui", "appkey"].forEach((k) => {
     $("v-" + k).textContent = "—";
@@ -539,9 +549,48 @@ function scan() {
   harvest("deveui", /deveui\s*[:=]\s*([0-9a-fA-F]{16})/i);
   harvest("appeui", /appeui\s*[:=]\s*([0-9a-fA-F]{16})/i);
   harvest("appkey", /appkey\s*[:=]\s*([0-9a-fA-F]{32})/i);
+  parseDiagnostics();
+  progress();
+  tryFinish();
+}
 
-  const n = progress();
-  if (n === 3 && running) finish();
+function tryFinish() { if (running && seqDone && progress() === 3) finish(); }
+
+// Friendly labels/units for known diagnostic fields; anything else is shown raw.
+const DIAG_META = {
+  "uuid":        { label: "Device UUID" },
+  "ver":         { label: "Firmware version", fmt: (v) => "0x" + v },
+  "device type": { label: "Device type" },
+  "type":        { label: "Device type" },
+  "volt":        { label: "Battery / supply", fmt: (v) => { const n = parseInt(v, 10); return (!isNaN(n) && n > 50) ? `${v} (${(n / 1000).toFixed(2)} V)` : v; } },
+  "db":          { label: "Signal (RSSI)" },
+};
+function escHtml(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+// Generic: capture every [key:value] the console emits (except the 3 keys shown above).
+function parseDiagnostics() {
+  const re = /\[\s*([a-z0-9_ ]+?)\s*:\s*([^\]]*?)\s*\]/gi;
+  let m, found = false;
+  while ((m = re.exec(buf))) {
+    const k = m[1].toLowerCase().trim();
+    if (k === "deveui" || k === "appeui" || k === "appkey") continue; // shown in Keys section
+    const v = m[2].trim();
+    if (v && diag[k] !== v) { diag[k] = v; found = true; }
+    else if (v) { diag[k] = v; }
+  }
+  if (found || Object.keys(diag).length) renderDiag();
+}
+function renderDiag() {
+  const keys = Object.keys(diag);
+  const el = $("diaglist");
+  if (!keys.length) { el.innerHTML = '<div><span class="k">Device diagnostics</span><span class="v" id="diag-empty">read together with the keys…</span></div>'; return; }
+  // show known fields first, in a stable order, then any extras
+  const order = ["device type", "type", "uuid", "ver", "volt", "db"];
+  keys.sort((a, b) => { const ia = order.indexOf(a), ib = order.indexOf(b); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib); });
+  el.innerHTML = keys.map((k) => {
+    const meta = DIAG_META[k] || { label: k };
+    let v = diag[k]; try { if (meta.fmt) v = meta.fmt(v); } catch (e) {}
+    return `<div><span class="k">${escHtml(meta.label)}</span><span class="v">${escHtml(v)}</span></div>`;
+  }).join("");
 }
 
 function harvest(key, re) {
@@ -572,13 +621,14 @@ async function write(cmd) {
 }
 
 async function runSequence() {
-  // READ-ONLY commands only.
-  const steps = ["ATE enter", "ATE get deveui", "ATE get appeui", "ATE get appkey"];
-  const fire = async () => {
+  // READ-ONLY commands only. Keys first, then diagnostics (firmware-derived GETs).
+  seqDone = false;
+  const keySteps = ["ATE enter", "ATE get deveui", "ATE get appeui", "ATE get appkey"];
+  const diagSteps = ["ATE get uuid", "ATE get ver", "ATE get device type", "ATE get volt", "ATE get db"];
+  const fire = async (steps, skipHave) => {
     for (const c of steps) {
       if (!running) return;
-      // skip gets we already have
-      if (c.startsWith("ATE get ")) {
+      if (skipHave && c.startsWith("ATE get ")) {       // skip keys we already have
         const k = c.split(" ").pop();
         if (got[k]) continue;
       }
@@ -588,14 +638,16 @@ async function runSequence() {
       await sleep(c === "ATE enter" ? 1600 : 1300);
     }
   };
-  await fire();
-  // one retry pass for anything still missing, while the window is open
-  seqTimer = setTimeout(async () => {
-    if (running && progress() < 3) {
-      log("retry: re-requesting missing values");
-      await fire();
-    }
-  }, 900);
+  await fire(keySteps, true);
+  await fire(diagSteps, false);
+  // one retry pass for any key still missing
+  if (running && progress() < 3) {
+    log("retry: re-requesting missing keys");
+    await fire(keySteps, true);
+  }
+  await sleep(300);          // let the last reply drain
+  seqDone = true;
+  tryFinish();
 }
 
 function finish() {
