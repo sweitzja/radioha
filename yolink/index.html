@@ -177,8 +177,13 @@
     don't paste them into web pages or share them, and never commit them to a public repository.
   </div>
 
-  <details>
-    <summary>Raw serial log</summary>
+  <details open id="debugwrap">
+    <summary>Debug log — <b>safe to paste back</b> (key values are redacted)</summary>
+    <div style="display:flex; gap:8px; align-items:center; margin:8px 0;">
+      <button id="copylog" type="button">Copy log</button>
+      <button id="clearlog" type="button">Clear</button>
+      <span class="muted" id="loghint">Press Start, reset the sensor, then click “Copy log” and paste it back.</span>
+    </div>
     <pre class="log" id="log"></pre>
   </details>
 
@@ -238,7 +243,8 @@ const dec = new TextDecoder();
 let port = null, reader = null, writer = null;
 let keepReading = false, buf = "", running = false, phase = "idle";
 const got = { deveui: null, appeui: null, appkey: null };
-let seqTimer = null, countTimer = null, enterTimer = null;
+let seqTimer = null, countTimer = null, enterTimer = null, diagTimer = null;
+let rxTotal = 0, knocks = 0;
 
 // ---- Web Serial support detection ----------------------------------------
 const WEB_SERIAL_OK = ("serial" in navigator) && typeof navigator.serial.requestPort === "function";
@@ -260,10 +266,17 @@ const WEB_SERIAL_OK = ("serial" in navigator) && typeof navigator.serial.request
   compat.textContent = "✓ This browser supports Web Serial — you're ready. Connect the FTDI and select the COM port below.";
 })();
 
+// Redact anything that looks like a key or EUI (hex run >= 16) so the log is
+// safe to paste back. Spaced hex byte-dumps (TX lines) are not affected.
+function redactLog(s) {
+  return String(s).replace(/[0-9a-fA-F]{16,}/g, (m) => `<${m.length}hex-redacted>`);
+}
 function log(msg) {
   const t = new Date().toLocaleTimeString();
-  $("log").textContent += `[${t}] ${msg}\n`;
-  $("log").scrollTop = $("log").scrollHeight;
+  const el = $("log");
+  if (!el) return;
+  el.textContent += `[${t}] ${redactLog(msg)}\n`;
+  el.scrollTop = el.scrollHeight;
 }
 function setRun(text, cls) {
   const el = $("run"); el.textContent = text;
@@ -345,10 +358,25 @@ $("agree").addEventListener("click", (e) => { if (e.target === $("agree")) close
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("agree").classList.contains("show")) closeAgree(); });
 $("stop").onclick = () => stop("Stopped.");
 
+$("copylog").onclick = async () => {
+  const text = $("log").textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    $("copylog").textContent = "Copied ✓";
+  } catch (e) {
+    // fallback: select the log so the user can press Ctrl+C
+    const r = document.createRange(); r.selectNodeContents($("log"));
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    $("copylog").textContent = "Selected — press Ctrl+C";
+  }
+  setTimeout(() => { $("copylog").textContent = "Copy log"; }, 1800);
+};
+$("clearlog").onclick = () => { $("log").textContent = ""; };
+
 async function start() {
   if (!port) return;
   got.deveui = got.appeui = got.appkey = null;
-  buf = "";
+  buf = ""; rxTotal = 0; knocks = 0;
   ["deveui", "appeui", "appkey"].forEach((k) => {
     $("v-" + k).textContent = "—";
     $("kv-" + k).className = "kv";
@@ -357,20 +385,34 @@ async function start() {
   progress();
 
   const baud = Number($("baud").value);
+  log("── run start ──  tool build 2026-12-25d (break-recover + knock)");
+  log("secureContext=" + window.isSecureContext + "  navigator.serial=" + (!!navigator.serial));
+  log("UA: " + navigator.userAgent);
+  try {
+    const info = port.getInfo ? port.getInfo() : {};
+    log("port VID:" + (info.usbVendorId || "?").toString(16) + " PID:" + (info.usbProductId || "?").toString(16));
+  } catch (e) {}
+  log("opening @ " + baud + " 8N1, flow=none…");
   try {
     await port.open({ baudRate: baud, dataBits: 8, parity: "none", stopBits: 1, flowControl: "none" });
   } catch (e) {
     $("status").textContent = "Could not open port: " + e.message + " (is another program using it?)";
-    log("open() failed: " + e.message);
+    log("open() FAILED: " + e.message);
     return;
   }
-  running = true; phase = "armed";   // listen for the banner immediately, not only after the countdown
+  log("port opened OK; readable=" + (!!port.readable) + " writable=" + (!!port.writable));
+  try {
+    if (port.setSignals) { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); log("DTR/RTS set low"); }
+  } catch (e) { log("setSignals skipped: " + e.message); }
+  running = true; phase = "armed";   // armed from the moment Start is pressed
   $("start").disabled = true; $("stop").disabled = false; $("choose").disabled = true;
   setRun("listening", "busy");
-  log("Port opened @ " + baud + " 8N1.");
-  readLoop();            // start reading immediately
+  readLoop();            // start reading immediately (and recover from break glitches)
   powerCycleCountdown(); // guide the battery pull (purely visual)
   startEnterPoll();      // keep knocking so reset timing doesn't matter
+  diagTimer = setInterval(() => {
+    if (running && phase !== "reading") log("· heartbeat phase=" + phase + " rxBytes=" + rxTotal + " knocks=" + knocks);
+  }, 3000);
 }
 
 // Poll "ATE enter" every ~1.5 s while armed. The ATE console only answers for
@@ -410,26 +452,37 @@ function powerCycleCountdown() {
 }
 
 async function readLoop() {
-  try {
+  keepReading = true;
+  // Resetting the sensor produces a BREAK / framing glitch that ERRORS the Web
+  // Serial stream ("Break received"). That glitch happens at the exact moment the
+  // boot banner arrives, so we must NOT give up: release the reader and re-acquire
+  // from the auto-replaced readable stream, then keep reading.
+  while (keepReading && port && port.readable) {
     reader = port.readable.getReader();
-    keepReading = true;
-    while (keepReading) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value && value.length) {
-        const s = dec.decode(value, { stream: true });
-        buf += s;
-        if (buf.length > 4000) buf = buf.slice(-2000);
-        const printable = s.replace(/[^\x20-\x7e]/g, ".");
-        if (printable.trim()) log("RX " + printable);
-        scan();
+    try {
+      while (keepReading) {
+        const { value, done } = await reader.read();
+        if (done) { log("reader done"); break; }
+        if (value && value.length) {
+          rxTotal += value.length;
+          const s = dec.decode(value, { stream: true });
+          buf += s;
+          if (buf.length > 4000) buf = buf.slice(-2000);
+          const printable = s.replace(/[^\x20-\x7e]/g, ".");
+          log("RX " + value.length + "B: " + printable);
+          scan();
+        }
       }
+    } catch (e) {
+      // Non-fatal serial error (break/framing/parity/overrun): recover & continue.
+      log("RX glitch recovered (" + e.message + ") — re-attaching reader");
+    } finally {
+      try { reader && reader.releaseLock(); } catch (e2) {}
+      reader = null;
     }
-  } catch (e) {
-    if (running) log("read error: " + e.message);
-  } finally {
-    try { reader && reader.releaseLock(); } catch (e) {}
+    if (keepReading) await sleep(60);   // let the stream settle before re-attaching
   }
+  if (keepReading) log("read loop ended: port.readable is null (device disconnected?)");
 }
 
 function scan() {
@@ -462,14 +515,22 @@ function harvest(key, re) {
     $("kv-" + key).className = "kv got";
     const btn = document.querySelector(`[data-copy="${key}"]`);
     btn.disabled = false;
-    log("✔ " + key + " = " + (key === "appkey" ? got[key].slice(0, 6) + "… (hidden in log)" : got[key]));
+    log("✔ " + key + " CAPTURED (value shown on screen, redacted here)");
   }
 }
 
 async function write(cmd) {
-  if (!writer) writer = port.writable.getWriter();
-  await writer.write(enc(cmd + " \r\n"));   // trailing space before CRLF — required by the parser
-  log("TX " + cmd);
+  try {
+    if (!writer) writer = port.writable.getWriter();
+    const bytes = enc(cmd + " \r\n");        // trailing space before CRLF — required by the parser
+    await writer.write(bytes);
+    const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    if (cmd === "ATE enter") knocks++;
+    log("TX " + cmd + "  [" + hex + "]");
+  } catch (e) {
+    log("TX FAILED for " + cmd + ": " + e.message);
+    throw e;
+  }
 }
 
 async function runSequence() {
@@ -513,6 +574,7 @@ async function stop(msg, keepResults) {
   if (countTimer) { clearInterval(countTimer); countTimer = null; }
   if (seqTimer) { clearTimeout(seqTimer); seqTimer = null; }
   if (enterTimer) { clearInterval(enterTimer); enterTimer = null; }
+  if (diagTimer) { clearInterval(diagTimer); diagTimer = null; }
   $("count").style.display = "none";
   try { reader && await reader.cancel(); } catch (e) {}
   try { writer && writer.releaseLock(); } catch (e) {} writer = null;
