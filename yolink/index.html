@@ -141,9 +141,9 @@
 
     <ol class="steps" id="steps">
       <li data-k="port">Select the serial port above</li>
-      <li data-k="arm">Press <b>Start</b> — the tool begins listening</li>
-      <li data-k="power">Remove the batteries, wait ~10&nbsp;s, then replace them &nbsp;<i>(or briefly tap RST pin&nbsp;5 → GND)</i></li>
-      <li data-k="boot">Wait for the <code>ATE enter init</code> boot banner</li>
+      <li data-k="arm">Press <b>Start</b> — the tool begins knocking on the console</li>
+      <li data-k="power">Reset the sensor — pull &amp; replace the batteries, or briefly tap <b>RST pin&nbsp;5 → GND</b> &nbsp;<i>(timing doesn't matter)</i></li>
+      <li data-k="boot">The tool keeps sending <code>ATE enter</code> until the console answers <code>ATE ack ok</code></li>
       <li data-k="read">Keys are read in the ~20&nbsp;s console window</li>
     </ol>
 
@@ -238,7 +238,7 @@ const dec = new TextDecoder();
 let port = null, reader = null, writer = null;
 let keepReading = false, buf = "", running = false, phase = "idle";
 const got = { deveui: null, appeui: null, appkey: null };
-let seqTimer = null, countTimer = null;
+let seqTimer = null, countTimer = null, enterTimer = null;
 
 // ---- Web Serial support detection ----------------------------------------
 const WEB_SERIAL_OK = ("serial" in navigator) && typeof navigator.serial.requestPort === "function";
@@ -368,8 +368,20 @@ async function start() {
   $("start").disabled = true; $("stop").disabled = false; $("choose").disabled = true;
   setRun("listening", "busy");
   log("Port opened @ " + baud + " 8N1.");
-  readLoop();           // start reading immediately
-  powerCycleCountdown(); // guide the battery pull
+  readLoop();            // start reading immediately
+  powerCycleCountdown(); // guide the battery pull (purely visual)
+  startEnterPoll();      // keep knocking so reset timing doesn't matter
+}
+
+// Poll "ATE enter" every ~1.5 s while armed. The ATE console only answers for
+// ~20 s after a reset, and the boot banner is sent once — easy to miss live.
+// Knocking repeatedly means that whenever the user resets, the next knock lands
+// inside the open window, we get "ATE ack ok", and the read sequence fires.
+function startEnterPoll() {
+  write("ATE enter").catch(() => {});
+  enterTimer = setInterval(() => {
+    if (running && phase === "armed") write("ATE enter").catch(() => {});
+  }, 1500);
 }
 
 function powerCycleCountdown() {
@@ -387,11 +399,11 @@ function powerCycleCountdown() {
     } else {
       clearInterval(countTimer); countTimer = null;
       if (phase === "armed") {   // only if the banner hasn't already fired
-        $("count").textContent = "Listening…";
+        $("count").textContent = "Knocking…";
         $("count").style.fontSize = "26px";
-        $("status").textContent = "Replace the batteries now (or tap RST pin 5 → GND). Waiting for the boot banner…";
+        $("status").textContent = "Reset the sensor now — pull & replace the batteries, or tap RST pin 5 → GND. Timing doesn't matter; keep knocking until it answers.";
         activate("boot");
-        log("Listening for 'ATE enter init' banner.");
+        log("Knocking the console (ATE enter every 1.5 s) — reset the sensor anytime.");
       }
     }
   }, 1000);
@@ -421,14 +433,15 @@ async function readLoop() {
 }
 
 function scan() {
-  // banner → fire the read sequence (armed from the moment Start is pressed)
-  if (phase === "armed" && /enter\s+init|ate\s+enter/i.test(buf)) {
+  // The console is live once we see the boot banner OR an ack to our knock.
+  if (phase === "armed" && /enter\s+init|ack\s+ok/i.test(buf)) {
     phase = "reading";
     if (countTimer) { clearInterval(countTimer); countTimer = null; }
+    if (enterTimer) { clearInterval(enterTimer); enterTimer = null; }
     activate("read");
     $("count").style.display = "none";
-    $("status").textContent = "Sensor booted — reading keys (≈20 s window)…";
-    log(">>> banner seen, sending read sequence");
+    $("status").textContent = "Console open — reading keys (≈20 s window)…";
+    log(">>> console live, sending read sequence");
     runSequence();
   }
   // parse any values present in the buffer
@@ -499,6 +512,7 @@ async function stop(msg, keepResults) {
   running = false; keepReading = false; phase = "idle";
   if (countTimer) { clearInterval(countTimer); countTimer = null; }
   if (seqTimer) { clearTimeout(seqTimer); seqTimer = null; }
+  if (enterTimer) { clearInterval(enterTimer); enterTimer = null; }
   $("count").style.display = "none";
   try { reader && await reader.cancel(); } catch (e) {}
   try { writer && writer.releaseLock(); } catch (e) {} writer = null;
