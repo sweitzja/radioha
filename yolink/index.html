@@ -364,7 +364,7 @@ async function start() {
     log("open() failed: " + e.message);
     return;
   }
-  running = true; phase = "countdown";
+  running = true; phase = "armed";   // listen for the banner immediately, not only after the countdown
   $("start").disabled = true; $("stop").disabled = false; $("choose").disabled = true;
   setRun("listening", "busy");
   log("Port opened @ " + baud + " 8N1.");
@@ -386,12 +386,13 @@ function powerCycleCountdown() {
       $("status").textContent = "Batteries out — wait… then replace (or tap RST pin 5 → GND).";
     } else {
       clearInterval(countTimer); countTimer = null;
-      $("count").textContent = "Listening…";
-      $("count").style.fontSize = "26px";
-      $("status").textContent = "Replace the batteries now (or tap RST pin 5 → GND). Waiting for the boot banner…";
-      phase = "armed";
-      activate("boot");
-      log("Armed: waiting for 'ATE enter init' banner.");
+      if (phase === "armed") {   // only if the banner hasn't already fired
+        $("count").textContent = "Listening…";
+        $("count").style.fontSize = "26px";
+        $("status").textContent = "Replace the batteries now (or tap RST pin 5 → GND). Waiting for the boot banner…";
+        activate("boot");
+        log("Listening for 'ATE enter init' banner.");
+      }
     }
   }, 1000);
 }
@@ -420,9 +421,10 @@ async function readLoop() {
 }
 
 function scan() {
-  // banner → fire the read sequence (only after countdown)
+  // banner → fire the read sequence (armed from the moment Start is pressed)
   if (phase === "armed" && /enter\s+init|ate\s+enter/i.test(buf)) {
     phase = "reading";
+    if (countTimer) { clearInterval(countTimer); countTimer = null; }
     activate("read");
     $("count").style.display = "none";
     $("status").textContent = "Sensor booted — reading keys (≈20 s window)…";
@@ -469,7 +471,9 @@ async function runSequence() {
         if (got[k]) continue;
       }
       await write(c);
-      await sleep(600);
+      // the parser needs ~1-2 s to drain each line (§21.3); blasting faster gets
+      // the bytes echoed but never parsed — give "ATE enter" a little extra.
+      await sleep(c === "ATE enter" ? 1600 : 1300);
     }
   };
   await fire();
@@ -479,7 +483,7 @@ async function runSequence() {
       log("retry: re-requesting missing values");
       await fire();
     }
-  }, 2500);
+  }, 900);
 }
 
 function finish() {
