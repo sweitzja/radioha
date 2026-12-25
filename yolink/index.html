@@ -124,7 +124,6 @@
   <h2>1 · Serial port</h2>
   <div class="card">
     <div class="row">
-      <select id="portList" title="Previously allowed ports"><option value="">— no port selected —</option></select>
       <button id="choose">Select COM port…</button>
       <select id="baud" title="Baud rate">
         <option value="57600" selected>57600 baud (YL09 default)</option>
@@ -315,26 +314,8 @@ function progress() {
 }
 
 // ---- port selection -------------------------------------------------------
-async function refreshPorts() {
-  if (!("serial" in navigator)) return;
-  const ports = await navigator.serial.getPorts();
-  const sel = $("portList");
-  sel.innerHTML = '<option value="">— no port selected —</option>';
-  ports.forEach((p, i) => {
-    const info = p.getInfo ? p.getInfo() : {};
-    const id = (info.usbVendorId != null)
-      ? ` (VID:${info.usbVendorId.toString(16).padStart(4,"0")} PID:${(info.usbProductId||0).toString(16).padStart(4,"0")})`
-      : "";
-    const opt = document.createElement("option");
-    opt.value = String(i); opt.textContent = `Port ${i + 1}${id}`;
-    sel.appendChild(opt);
-  });
-  if (port) {
-    const idx = ports.indexOf(port);
-    if (idx >= 0) sel.value = String(idx);
-  }
-  return ports;
-}
+// The browser's own COM-port chooser (requestPort) is the selection — no extra
+// dropdown needed. The chosen port's VID/PID shows in the pill beside the button.
 async function usePort(p) {
   port = p;
   const info = p.getInfo ? p.getInfo() : {};
@@ -348,16 +329,8 @@ async function usePort(p) {
 $("choose").onclick = async () => {
   try {
     const p = await navigator.serial.requestPort();
-    await refreshPorts();
     await usePort(p);
   } catch (e) { log("Port selection cancelled."); }
-};
-$("portList").onchange = async (e) => {
-  const v = e.target.value;
-  if (v === "") return;
-  const ports = await navigator.serial.getPorts();
-  const p = ports[Number(v)];
-  if (p) await usePort(p);
 };
 
 // ---- the run --------------------------------------------------------------
@@ -610,8 +583,14 @@ document.querySelectorAll(".copy").forEach((b) => {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// init
-refreshPorts();
+// init — silently reconnect if exactly one port was granted before
+(async () => {
+  try {
+    if (!("serial" in navigator)) return;
+    const ports = await navigator.serial.getPorts();
+    if (ports.length === 1) await usePort(ports[0]);
+  } catch (e) {}
+})();
 if ("serial" in navigator && navigator.serial.addEventListener) {
   navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "no port"; $("portState").className = "pill"; $("start").disabled = true; } });
 }
