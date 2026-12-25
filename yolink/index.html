@@ -52,7 +52,7 @@
   table.wire td:first-child { font-family: var(--mono); white-space: nowrap; font-weight: 600; }
   table.wire td.skip { color: var(--muted); font-weight: 400; }
   button.danger { background: var(--err); color: #fff; border-color: transparent; }
-  .donebox { display: none; align-items: center; gap: 12px; margin: 16px 0; padding: 14px 16px;
+  .donebox { display: none; align-items: flex-start; gap: 12px; margin: 16px 0; padding: 14px 16px;
              border: 2px solid #1a7f37; border-radius: 10px; background: rgba(26,127,55,.10);
              color: #137a32; font-weight: 700; font-size: 16px; }
   .donebox.show { display: flex; }
@@ -175,7 +175,12 @@
 
   <div class="donebox" id="donebox">
     <span class="check">✓</span>
-    <span>Done — all three keys retrieved.</span>
+    <span>
+      <b>Done — all three keys retrieved.</b><br>
+      Now <b>remove the sensor's batteries for ~10&nbsp;seconds, then replace them.</b> The read leaves the
+      device in ATE mode (LED flashing, stays awake, drains the battery); a power-cycle returns it to
+      normal operation.
+    </span>
   </div>
 
   <!-- 3. Results -->
@@ -595,8 +600,9 @@ async function runSequence() {
 
 function finish() {
   log("ALL THREE CAPTURED.");
-  $("status").textContent = "Done — DevEUI, AppEUI and AppKey retrieved.";
+  $("status").textContent = "Done — keys retrieved. Now power-cycle the sensor (batteries out ~10 s) to leave ATE mode.";
   $("donebox").classList.add("show");
+  log("Reminder: power-cycle the sensor (batteries out ~10 s) to exit ATE mode — it stays awake otherwise.");
   activate("read");
   document.querySelectorAll("#steps li").forEach((li) => li.className = "done");
   setRun("done", "live");
