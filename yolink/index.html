@@ -636,8 +636,8 @@ document.querySelectorAll(".copy").forEach((b) => {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// init — deliberately do NOT enumerate ports (no navigator.serial.getPorts()).
-// The tool never touches your serial ports until you explicitly click
+// init — the tool never enumerates or re-selects previously-granted ports on
+// load. It touches the serial subsystem only when you explicitly click
 // "Select COM port…" and pick one, so nothing about your machine is read on load.
 if ("serial" in navigator && navigator.serial.addEventListener) {
   navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "Select a Port"; $("portState").className = "pill"; $("choose").textContent = "Select COM port…"; $("start").disabled = true; $("portinfo").style.display = "none"; } });
