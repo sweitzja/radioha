@@ -170,7 +170,7 @@
     <div class="status" id="status">Idle.</div>
     <div class="count" id="count" style="display:none">10</div>
     <div class="bar"><i id="prog"></i></div>
-    <div class="hint" id="progtxt">0 of 3 read</div>
+    <div class="hint" id="progtxt">0 of 8 read (0/3 keys · 0/5 diagnostics)</div>
   </div>
 
   <div class="donebox" id="donebox">
@@ -333,11 +333,14 @@ function activate(key) {
     li.className = j < i ? "done" : (j === i ? "active" : "");
   });
 }
+const EXPECTED_DIAG = 5;   // uuid, ver, device type, volt, db (see diagSteps)
 function progress() {
-  const n = ["deveui", "appeui", "appkey"].filter((k) => got[k]).length;
-  $("prog").style.width = (n / 3 * 100) + "%";
-  $("progtxt").textContent = `${n} of 3 read`;
-  return n;
+  const keys = ["deveui", "appeui", "appkey"].filter((k) => got[k]).length;
+  const dg = Math.min(Object.keys(diag).length, EXPECTED_DIAG);   // diagnostics captured so far
+  const n = keys + dg, total = 3 + EXPECTED_DIAG;                 // 8 reads in all
+  $("prog").style.width = (n / total * 100) + "%";
+  $("progtxt").textContent = `${n} of ${total} read (${keys}/3 keys · ${dg}/${EXPECTED_DIAG} diagnostics)`;
+  return keys;   // finish/retry logic keys off the 3 keys, not the diagnostics
 }
 
 // ---- port selection -------------------------------------------------------
