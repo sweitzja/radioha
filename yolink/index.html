@@ -319,12 +319,16 @@ function progress() {
 async function usePort(p) {
   port = p;
   const info = p.getInfo ? p.getInfo() : {};
-  const id = (info.usbVendorId != null) ? `VID:${info.usbVendorId.toString(16)} PID:${(info.usbProductId||0).toString(16)}` : "selected";
-  $("portState").textContent = id;
+  const id = (info.usbVendorId != null)
+    ? `${info.usbVendorId.toString(16).padStart(4, "0")}:${(info.usbProductId || 0).toString(16).padStart(4, "0")}`
+    : "";
+  $("portState").textContent = "✓ Port selected" + (id ? ` (${id})` : "");
   $("portState").className = "pill live";
+  $("choose").textContent = "Change COM port…";
   $("start").disabled = false;
   activate("arm");
-  log("Port selected (" + id + ").");
+  $("status").textContent = "COM port selected — press Start. (The port is opened when you press Start.)";
+  log("Port selected (VID:PID " + (id || "?") + ").");
 }
 $("choose").onclick = async () => {
   try {
@@ -592,7 +596,7 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
   } catch (e) {}
 })();
 if ("serial" in navigator && navigator.serial.addEventListener) {
-  navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "no port"; $("portState").className = "pill"; $("start").disabled = true; } });
+  navigator.serial.addEventListener("disconnect", (e) => { if (e.target === port) { log("Port disconnected."); stop("Port disconnected."); port = null; $("portState").textContent = "no port"; $("portState").className = "pill"; $("choose").textContent = "Select COM port…"; $("start").disabled = true; } });
 }
 activate("port");
 </script>
