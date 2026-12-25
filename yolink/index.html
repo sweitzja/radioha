@@ -52,6 +52,13 @@
   table.wire td:first-child { font-family: var(--mono); white-space: nowrap; font-weight: 600; }
   table.wire td.skip { color: var(--muted); font-weight: 400; }
   button.danger { background: var(--err); color: #fff; border-color: transparent; }
+  .donebox { display: none; align-items: center; gap: 12px; margin: 16px 0; padding: 14px 16px;
+             border: 2px solid #1a7f37; border-radius: 10px; background: rgba(26,127,55,.10);
+             color: #137a32; font-weight: 700; font-size: 16px; }
+  .donebox.show { display: flex; }
+  .donebox .check { display: inline-flex; align-items: center; justify-content: center;
+                    width: 30px; height: 30px; border-radius: 50%; background: #1a7f37;
+                    color: #fff; font-size: 18px; flex: none; }
   .modalbg { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: center; justify-content: center; padding: 20px; z-index: 100; }
   .modalbg.show { display: flex; }
   .modal { background: var(--bg); border: 2px solid var(--err); border-radius: 12px; max-width: 540px; width: 100%; padding: 22px 22px 18px; box-shadow: 0 12px 48px rgba(0,0,0,.45); }
@@ -151,6 +158,11 @@
     <div class="count" id="count" style="display:none">10</div>
     <div class="bar"><i id="prog"></i></div>
     <div class="hint" id="progtxt">0 of 3 read</div>
+  </div>
+
+  <div class="donebox" id="donebox">
+    <span class="check">✓</span>
+    <span>Done — all three keys retrieved.</span>
   </div>
 
   <!-- 3. Results -->
@@ -377,6 +389,7 @@ async function start() {
   if (!port) return;
   got.deveui = got.appeui = got.appkey = null;
   buf = ""; rxTotal = 0; knocks = 0;
+  $("donebox").classList.remove("show");
   ["deveui", "appeui", "appkey"].forEach((k) => {
     $("v-" + k).textContent = "—";
     $("kv-" + k).className = "kv";
@@ -563,6 +576,7 @@ async function runSequence() {
 function finish() {
   log("ALL THREE CAPTURED.");
   $("status").textContent = "Done — DevEUI, AppEUI and AppKey retrieved.";
+  $("donebox").classList.add("show");
   activate("read");
   document.querySelectorAll("#steps li").forEach((li) => li.className = "done");
   setRun("done", "live");
