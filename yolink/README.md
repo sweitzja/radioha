@@ -122,10 +122,39 @@ The write-up above is tidy; the actual path was not. Roughly in order:
     model→decoder mapping (the model even shows on the Home Assistant device card) — so the YS7804 now decodes
     **motion live**, off the air, with no hub and no cloud.
 
-## Use your own hardware only
+## Legal notes and disclosures
 
-This is an independent interoperability tool for **devices you own**. Opening a sensor and attaching wiring
-can damage it and will likely void its warranty. The keys it reveals are **secrets** — anyone who has them
-can impersonate or decrypt your device, so never share them or commit them anywhere public. “YoLink” and
-“YoSmart” are trademarks of YoSmart, Inc.; this project is not affiliated with, authorized, or endorsed by
-YoSmart. Trademarked names are used nominatively, only to describe interoperability with hardware you own.
+For the record — how this work was done and on what basis.
+
+- **Purpose — interoperability on hardware you own.** This is reverse engineering done solely to make a device
+  **you purchased and own** interoperate with **your own** home-automation system (Home Assistant / RadioHA),
+  for personal, non-commercial use — the kind of interoperability reverse engineering recognized under, e.g.,
+  **17 U.S.C. § 1201(f)**. Nothing here circumvents a protection measure to reach third-party copyrighted
+  content; it reads the owner's own device's own configuration off the owner's own board.
+- **No confidential or non-public information.** Everything here comes from (a) **your own device** and your
+  own measurements of it, and (b) **publicly available sources** — the public
+  [dynacylabs/yolink-re](https://github.com/dynacylabs/yolink-re) teardown (MIT), public STMicroelectronics and
+  Semtech datasheets, public FCC filings, and the public IEEE OUI registry. No YoLink/YoSmart confidential
+  materials, trade secrets, internal documentation, source code, or signing credentials were obtained, used,
+  or relied on.
+- **No keys, secrets, or vendor firmware are published.** This page and the public RadioHA repository contain
+  **no device keys, session keys, AppKeys, API tokens, passwords, or vendor firmware**. The keys the tool
+  reads are **secrets** — anyone who has them can impersonate or decrypt your device — so they stay only on
+  your own machine; never share them or commit them anywhere public. Citations to prior-art repositories are
+  references, not redistribution of anyone's firmware or intellectual property.
+- **Trademarks.** “YoLink” and “YoSmart” are trademarks of **YoSmart, Inc.**; “STM32” of
+  **STMicroelectronics**; “SX1276” and “LoRa” of **Semtech**; “LoRaWAN” of the **LoRa Alliance**. All other
+  marks belong to their respective owners. These names are used here only **nominatively** — to identify the
+  hardware and standards involved and to enable interoperability. They are **not our trademarks**, and no
+  ownership, affiliation, or endorsement is claimed or implied.
+- **No affiliation or endorsement.** This project is **not affiliated with, sponsored by, or endorsed by**
+  YoSmart / YoLink, STMicroelectronics, Semtech, the LoRa Alliance, or dynacylabs.
+- **Receive-only, listen-only.** RadioHA's single-channel mode here is **listen-only** — it passively receives
+  the sensor's own transmissions and **sends the device nothing** (no rate, channel, or join commands).
+  Operate any transmitting radio in accordance with your local RF regulations.
+- **No warranty; use at your own risk.** Opening a sensor and attaching wiring will likely **void its
+  warranty** and can **permanently damage** the device. All information here is provided **“as is,” without
+  warranty of any kind**. The authors accept **no liability** for any damage, data loss, bricked hardware,
+  regulatory issue, or other consequence arising from its use.
+- **Not for abuse.** This enables an owner to receive **their own** sensor locally. It is **not** intended or
+  to be used to access devices you do not own, to defraud the vendor, or to evade paid services.
