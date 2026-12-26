@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import loader  # noqa: F401
 from radioha.lorawan import PacketForwarder, Reception
 from radioha import lorawan_codec, lorawan_sensecap
-from radioha.lorawan_join import JoinManager, _crypt_data, _data_mic, _mic
+from radioha.lorawan_join import JoinManager, JoinRequest, OPEN_KEY, _crypt_data, _data_mic, _mic
 from radioha.lorawan_profiles import PROFILES
 from radioha.tracker import Tracker, packet_view
 
@@ -28,6 +28,12 @@ PEER = ("192.0.2.10", 7000)
 def request(nonce):
     body = bytes.fromhex("00 0102030405060708 8877665544332211") + nonce.to_bytes(2, "little")
     return Reception(body + _mic(KEY, body), 904_500_000, -48, 13.2, "SF10BW125", 0xFFFF0000, None, PEER[0])
+
+
+def open_request(nonce):
+    """A join request signed with the public open key, as a device sends after it is reset and loses its agreed key."""
+    body = bytes.fromhex("00 0102030405060708 8877665544332211") + nonce.to_bytes(2, "little")
+    return Reception(body + _mic(OPEN_KEY, body), 904_500_000, -48, 13.2, "SF10BW125", 0xFFFF0000, None, PEER[0])
 
 
 class JoinTests(unittest.IsolatedAsyncioTestCase):
@@ -113,6 +119,72 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((dev["protocol"], dev["packets"], dev["last_seen"]), ("lorawan", 1, self.clock.now))
         self.assertEqual(dev["signal"][f"lorawan-{GATEWAY}"]["rssi"], -48)
         self.assertNotIn(KEY.hex(), json.dumps(self.manager.view()))
+
+    def _private_device(self, **extra):
+        """A registered device on a private key with an active session, as after a key exchange."""
+        self.saved = {"devices": {DEV_EUI: {"join_eui": "0807060504030201", "root_key": KEY.hex(),
+                      "key_origin": "exchange", "nonces": [1], "gateway": GATEWAY,
+                      "active": {"address": 0x111, "fcnt": 3}, **extra}}}
+        self.manager = self.build_manager()
+
+    def test_join_disposition_classifies_resend_regression_and_open_key(self):
+        def jr(nonce, key=KEY):
+            body = bytes.fromhex("00 0102030405060708 8877665544332211") + nonce.to_bytes(2, "little")
+            return JoinRequest.parse(body + _mic(key, body))
+        device = {"join_eui": "0807060504030201", "root_key": KEY.hex(), "nonces": [2, 5]}
+        d = self.manager._join_disposition
+        self.assertEqual(d(device, jr(3)), "ok")                         # fresh nonce, current key
+        self.assertEqual(d(device, jr(2)), "nonce_heal")                 # an older nonce returned: counter regressed
+        self.assertEqual(d(device, jr(5)), "reject")                     # a resend of the latest nonce: ignore
+        self.assertEqual(d(device, jr(1, OPEN_KEY)), "reprovision")      # back on the public open key: a reset
+        self.assertEqual(d({**device, "join_eui": "FFFFFFFFFFFFFFFF"}, jr(3)), "reject")   # wrong network
+        self.assertEqual(d({**device, "root_key": OPEN_KEY.hex()}, jr(3, OPEN_KEY)), "ok")  # already open: normal
+
+    async def test_open_key_rejoin_of_private_device_is_held_and_flagged(self):
+        self._private_device()
+        self.manager.observe(GATEWAY, open_request(7))
+        await asyncio.sleep(0)
+        self.assertEqual(self.sent, [])                                  # secure default: held, never auto-accepted
+        dev = self.saved["devices"][DEV_EUI]
+        self.assertEqual(dev["root_key"], KEY.hex())                     # key untouched by the unproven open-key join
+        self.assertEqual(dev["reset_seen"]["nonce"], 7)                  # surfaced for the warned reset button
+        self.assertTrue(self.manager.downlink_view(DEV_EUI)["reset_seen"])
+
+    async def test_reprovision_button_resets_to_open_key_and_clears_nonces(self):
+        self._private_device(reset_seen={"at": 1, "gateway": GATEWAY, "nonce": 7})
+        await self.manager.async_reprovision(DEV_EUI)
+        dev = self.saved["devices"][DEV_EUI]
+        self.assertEqual(dev["root_key"], OPEN_KEY.hex())                # dropped to open key to agree a new one
+        self.assertEqual(dev["nonces"], [])
+        self.assertNotIn("key_origin", dev)
+        self.assertNotIn("reset_seen", dev)
+
+    async def test_auto_mode_reprovisions_an_open_key_rejoin(self):
+        self._private_device(reprovision_mode="auto")
+        self.manager.observe(GATEWAY, open_request(7))
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.sent), 1)                              # insecure mode: accepted without a button
+        dev = self.saved["devices"][DEV_EUI]
+        self.assertEqual(dev["root_key"], OPEN_KEY.hex())
+        self.assertNotIn("key_origin", dev)
+
+    async def test_reprovision_mode_defaults_manual_and_toggles(self):
+        self._private_device()
+        dev = self.saved["devices"][DEV_EUI]
+        self.assertEqual(self.manager._reprovision_mode(dev), "manual")
+        await self.manager.async_set_reprovision_mode(DEV_EUI, "auto")
+        self.assertEqual(self.saved["devices"][DEV_EUI]["reprovision_mode"], "auto")
+        await self.manager.async_set_reprovision_mode(DEV_EUI, "manual")
+        self.assertNotIn("reprovision_mode", self.saved["devices"][DEV_EUI])
+        with self.assertRaises(ValueError):
+            await self.manager.async_set_reprovision_mode(DEV_EUI, "bogus")
+
+    async def test_nonce_regression_with_the_real_key_is_healed(self):
+        self._private_device(nonces=[1, 2, 7])
+        self.manager.observe(GATEWAY, request(2))                        # older nonce, signed with the real key
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.sent), 1)                              # accepted: the device kept its key
+        self.assertEqual(self.saved["devices"][DEV_EUI]["root_key"], KEY.hex())  # no downgrade
 
     async def test_gateway_rejection_uses_join_rx2(self):
         self.manager.observe(GATEWAY, request(1))

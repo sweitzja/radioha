@@ -49,7 +49,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("CC1101", found["lutron_caseta"]["reason"])
         self.assertEqual(found["rtl433-acurite-609txc"]["state"], "no_radio")
         self.assertEqual(found["rtl433-acurite-609txc"]["radios"], ["CC1101"])
-        self.assertEqual(result["counts"], {"running": 1, "ready": 0, "capture": 0, "no_decoder": 0, "no_radio": 9})   # one more: the AcuRite entry
+        self.assertEqual(result["counts"], {"running": 1, "ready": 0, "capture": 0, "no_decoder": 0, "no_radio": 10})   # single-channel LoRaWAN needs an SX127x, so no_radio on this SX1302 gateway
 
     def test_makerfabs_alone_reaches_only_its_band(self):
         found = states([MAKERFABS])

@@ -139,6 +139,7 @@ class RadioHAHub:
         self._ha_lorawan = None
         self._ha_lorawan_unregister = None
         self._dirty_joins = False
+        self._dirty_candidates = False
 
     # ---- lifecycle ------------------------------------------------------------------------------------------------
     async def async_start(self) -> None:
@@ -765,7 +766,8 @@ class RadioHAHub:
         return self.lorawan_updates.view(dev_eui)
 
     async def async_lorawan_downlink(self, key: str, action: str, *, fport: int = 0, payload: str = "",
-                                     confirm: bool = False, command_id: str = "", class_c: bool = False) -> dict:
+                                     confirm: bool = False, command_id: str = "", class_c: bool = False,
+                                     mode: str = "") -> dict:
         _dev, dev_eui = self._lorawan_device(key)
         joins = self.lorawan_joins
         if action == "queue":
@@ -776,6 +778,10 @@ class RadioHAHub:
             await joins.async_set_class_c(dev_eui, class_c)
         elif action == "reset_counters":
             await joins.async_reset_counters(dev_eui)
+        elif action == "reprovision":
+            await joins.async_reprovision(dev_eui)
+        elif action == "reprovision_mode":
+            await joins.async_set_reprovision_mode(dev_eui, mode)
         else:
             raise ValueError("Unknown action.")
         self._on_change("device", key)
@@ -787,6 +793,31 @@ class RadioHAHub:
             raise ValueError("The LoRaWAN listener is unavailable.")
         await self.lorawan_joins.async_register(dev_eui, app_key, join_eui, profile)
         return {"devices": self.lorawan_joins.view()}
+
+    async def async_register_lorawan_abp(self, dev_eui: str, dev_addr: str, nwk_key: str, app_key: str,
+                                         join_eui: str | None, profile: str | None) -> dict:
+        """Add an ABP device by its session keys (DevAddr + NwkSKey + AppSKey): it never joins, so RadioHA seeds
+        the session and decrypts its uplinks from the first one heard, over a single-channel 'lite' gateway."""
+        if self.lorawan_joins is None:
+            raise ValueError("The LoRaWAN listener is unavailable.")
+        await self.lorawan_joins.async_register_abp(dev_eui, dev_addr, nwk_key, app_key, join_eui, profile)
+        return {"devices": self.lorawan_joins.view()}
+
+    async def async_adopt_lorawan_by_key(self, dev_eui: str, app_key: str, device_type: str | None = None,
+                                         join_eui: str | None = None) -> dict:
+        """Adopt a heard ABP device (YoLink) by matching the entered AppKey to a heard frame's MIC, which reveals
+        its DevAddr. The AppKey is never logged. See JoinManager.adopt_by_key for the match and FcNt rules."""
+        if self.lorawan_joins is None:
+            raise ValueError("The LoRaWAN listener is unavailable.")
+        result = await self.lorawan_joins.adopt_by_key(dev_eui, app_key, device_type=device_type, join_eui=join_eui,
+                                                       frames=list(self.lorawan_traffic.packets))
+        return {**result, "devices": self.lorawan_joins.view()}
+
+    def lorawan_candidates(self) -> list[dict]:
+        """Heard uplink DevAddrs that match no adopted session, for the YoLink Compatible onboarding panel."""
+        if self.lorawan_joins is None:
+            return []
+        return self.lorawan_joins.unadopted_candidates(list(self.lorawan_traffic.packets))
 
     def _lorawan_esphome_payload(self, packet: dict, dev_eui: str, port: int, payload: bytes) -> None:
         """A catalog or report fragment from an ESPHome node that joined over LoRaWAN."""
@@ -922,6 +953,11 @@ class RadioHAHub:
                 eui, reception, received_at=now, on_uplink=partial(self._lorawan_application_uplink, packet),
                 on_decode=partial(self._lorawan_packet_decoded, packet))
             if packet["kind"] == "uplink" and not queued:
+                # Heard an uplink from no known session: it is (or refreshes) an unadopted "NO KEY" candidate, so
+                # the onboarding panel's candidate list must be recomputed and pushed on the next flush. Nothing
+                # else marks candidates dirty (an unmatched ABP uplink never changes join state).
+                self._dirty_candidates = True
+                self._schedule_flush()
                 self._lorawan_packet_decoded(packet, None, None,
                                              {"ok": False, "message": "No matching authenticated LoRaWAN session for this uplink."})
 
@@ -1227,6 +1263,12 @@ class RadioHAHub:
             self._handle_ook_train(data, gateway, hex_data, now, rssi)
             return
         if data.get("protocol") in (fsk.PROTOCOL, lora.PROTOCOL):
+            if data.get("protocol") == lora.PROTOCOL and lora.is_lorawan(str(data.get("profile") or "")):
+                try:
+                    self._lorawan_single_channel(data, gateway, hex_data, now, rssi)
+                except Exception:  # noqa: BLE001 - one bad packet must not stop the listener
+                    _LOGGER.exception("RadioHA could not process a single-channel LoRaWAN packet %s", hex_data)
+                return
             self._handle_generic_payload(data, gateway, hex_data, now, rssi)
             return
         try:
@@ -1284,6 +1326,24 @@ class RadioHAHub:
                 self._track_crystal(gateway, _to_float(data.get("offset")), common["frequency"])
         except Exception:  # noqa: BLE001 - one bad payload must not stop the listener
             _LOGGER.exception("RadioHA could not process a %s payload from %s", module.PROTOCOL, gateway)
+
+    def _lorawan_single_channel(self, data: dict, gateway: str, hex_data: str, now: float, rssi: int | None) -> None:
+        """A LoRa packet from a generic one-channel gateway camped on a single fixed LoRaWAN channel: feed it
+        straight into the LoRaWAN decoder. The gateway's non-hex id marks it a "link" to the join manager, so it is
+        accepted without a channel plan and its copies are ranked with any other gateway's; RadioHA never asks the
+        device to change rate or channel ("lite" LoRaWAN). Two single-channel gateways that both hear an uplink are
+        de-duplicated and the strongest copy answers (though single-channel devices here are listened to, not answered)."""
+        if self.lorawan_joins is None:
+            return
+        payload = bytes.fromhex(hex_data.replace(" ", ""))
+        if not payload:
+            return
+        profile = lora.PROFILES.get(str(data.get("profile") or ""), {})
+        frequency_hz = lora.reception_frequency_hz(_to_int(data.get("frequency")), profile)
+        reception = lorawan.Reception(payload, frequency_hz,
+                                      rssi if rssi is not None else -100, _to_float(data.get("snr")),
+                                      lora.data_rate(profile), int(now * 1_000_000), None)
+        self._lorawan_heard(gateway, gateway, reception, "radioha")
 
     def _track_crystal(self, gateway: str, offset_hz: float | None, frequency: int | None) -> None:
         """Keep a gateway's Crystal Correction on a narrow system (WirelessTag): every valid frame says how far off
@@ -1472,7 +1532,8 @@ class RadioHAHub:
         area_id = dev.get("area_id") or (dev.get("ha_area_id") if not dev.get("area") else None)
         area = ar.async_get(self.hass).async_get_area(area_id) if area_id else None
         return {"key": dev["key"], "kind": dev["kind"], "subtype": subtype, "kind_label": KIND_LABEL.get(subtype, subtype),
-                "protocol": protocol, "system": SYSTEMS.get(protocol, "Other"), "model": dev.get("ha_model"),
+                "protocol": protocol, "system": SYSTEMS.get(protocol, "Other"),
+                "model": dev.get("ha_model") or (app.get("model") if app else None),
                 "power_source": dev.get("power_source", ""), "power_type": battery.power_type(dev, app["profile"] if app else None),
                 "entity_id": self.primary_entity(dev), "name": self.display_name(dev), "custom_name": dev.get("name"),
                 "area": area.name if area else dev.get("area") or dev.get("ha_area"),
@@ -1487,7 +1548,8 @@ class RadioHAHub:
                 "caseta_shade_groups": self._caseta_groups.get(dev["key"]) if dev["kind"] == KIND_SHADE else None,
                 "caseta_cover_position": self._shade_cover_position(dev["key"]),
                 "caseta_light_state": self._caseta_light_state(dev["key"]),
-                "esphome_sensors": dev.get("esphome_sensors"), "esphome_report_at": dev.get("esphome_report_at")}
+                "esphome_sensors": dev.get("esphome_sensors"), "esphome_report_at": dev.get("esphome_report_at"),
+                "reset_seen": app.get("reset_seen") if app else None}
 
     def gateway_view(self, gw: dict) -> dict:
         now = time.time()
@@ -2122,6 +2184,7 @@ class RadioHAHub:
                 "gateways": [self.gateway_view(g) for g in self.tracker.gateways.values()],
                 "packets": [packet_view(p) for p in list(self.tracker.packets)[-200:]],
                 "lorawan_joins": self.lorawan_joins.view() if self.lorawan_joins else [],
+                "lorawan_candidates": self.lorawan_candidates(),
                 "plugin_problems": self.plugin_problems,
                 "pending_gateways": self.pending_gateways_view()}
 
@@ -2140,6 +2203,7 @@ class RadioHAHub:
             self._dirty_gateways.clear()
             self._dirty_packets.clear()
             self._dirty_joins = False
+            self._dirty_candidates = False
             self._dirty_pending = False
         elif self._flush_unsub is None:
             self._flush_unsub = async_call_later(self.hass, 0.5, self._flush)
@@ -2153,11 +2217,14 @@ class RadioHAHub:
                    "devices": [self.device_view(devices[k]) for k in self._dirty_devices if k in devices],
                    "gateways": [self.gateway_view(gateways[k]) for k in self._dirty_gateways if k in gateways],
                    "packets": [packet_view(p) for p in self._dirty_packets.values()]}
-        if self._dirty_joins and self.lorawan_joins is not None:
-            payload["lorawan_joins"] = self.lorawan_joins.view()
+        if self.lorawan_joins is not None:
+            if self._dirty_joins:
+                payload["lorawan_joins"] = self.lorawan_joins.view()
+            if self._dirty_joins or self._dirty_candidates:
+                payload["lorawan_candidates"] = self.lorawan_candidates()
         if self._dirty_pending:
             payload["pending_gateways"] = self.pending_gateways_view()
-        self._dirty_joins = self._dirty_pending = False
+        self._dirty_joins = self._dirty_candidates = self._dirty_pending = False
         self._dirty_devices.clear()
         self._dirty_gateways.clear()
         self._dirty_packets.clear()

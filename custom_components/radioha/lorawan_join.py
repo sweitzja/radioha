@@ -29,6 +29,7 @@ from .lorawan_profiles import PROFILES, native_formatter_sources, qingping_inter
 _LOGGER = logging.getLogger(__name__)
 UplinkInspection = Callable[[str | None, tuple[int, bytes] | None, dict], None]
 _NET_ID = bytes(3)  # Private network (NetID 000000, DevAddr prefix 0000000).
+YOLINK_OUI = "D88B4C"    # YoSmart (YoLink) DevEUI prefix: these devices are ABP and listened to on a single channel.
 _PENDING_SECONDS = 3600
 _MAX_PENDING_DEVICES = 128
 _MAX_FCNT_GAP = 16384
@@ -611,6 +612,12 @@ def _uplink_counter(payload: bytes, session: dict) -> int | None:
     body = payload[:-4]
     if 8 + (payload[5] & 15) > len(body):
         return None
+    if session.get("lorawan11"):
+        # LoRaWAN 1.1 uplink: the metadata-free MIC half is cmacF = AES-CMAC(FNwkSIntKey, B0 | msg)[0:2],
+        # carried in MIC bytes [2:4]. _data_mic already builds exactly that B0 block, so its first two bytes
+        # are cmacF. (A listen-only device never needs the cmacS half, which would require TxDr/TxCh.)
+        cmac_f = _data_mic(bytes.fromhex(session["fnwksint_key"]), body, counter, 0)
+        return counter if compare_digest(payload[-2:], cmac_f[:2]) else None
     expected = _data_mic(bytes.fromhex(session["nwk_key"]), body, counter, 0)
     return counter if compare_digest(payload[-4:], expected) else None
 
@@ -779,6 +786,192 @@ class JoinManager:
         if (heard := self._heard.get(dev_eui)) is not None:
             self._queue_join(heard)
 
+    async def async_register_abp(self, dev_eui: str, dev_addr: str, nwk_key: str, app_key: str,
+                                 join_eui: str | None = None, profile: str | None = None, *,
+                                 fnwksint_key: str | None = None, snwksint_key: str | None = None,
+                                 lorawan11: bool = False, model: str | None = None) -> None:
+        """Add a device by its ABP session keys. It never joins: RadioHA seeds the session now and decrypts the
+        device's uplinks from the first one it hears. Marked listen-only, so RadioHA never answers it or asks it to
+        change rate or channel - the match for a single-channel "lite" gateway and for devices (YoLink) that only
+        ever use ABP. For a 1.0.x device the NwkSKey and AppSKey are both the AppKey.
+
+        A LoRaWAN 1.1 device (YoLink) uses derived split session keys: pass lorawan11=True with fnwksint_key
+        (FNwkSIntKey, which authenticates the uplink MIC), the NwkSEncKey as nwk_key, and the AppSKey as app_key;
+        snwksint_key (SNwkSIntKey) is stored for completeness but unused while listen-only. When model is given and
+        profile is not, the decoder is selected from the model number automatically."""
+        dev_eui = re.sub(r"[\s:-]", "", dev_eui).upper()
+        dev_addr = re.sub(r"[\s:-]", "", dev_addr or "").upper()
+        join_eui = re.sub(r"[\s:-]", "", join_eui).upper() if join_eui else None
+        nwk_key = re.sub(r"[\s:-]", "", nwk_key or "").lower()
+        app_key = re.sub(r"[\s:-]", "", app_key or "").lower()
+        fnwksint_key = re.sub(r"[\s:-]", "", fnwksint_key or "").lower()
+        snwksint_key = re.sub(r"[\s:-]", "", snwksint_key or "").lower()
+        if re.fullmatch(r"[0-9A-F]{16}", dev_eui) is None:
+            raise ValueError("Enter the 16 hexadecimal characters of the DevEUI.")
+        if re.fullmatch(r"[0-9A-F]{8}", dev_addr) is None:
+            raise ValueError("Enter the 8 hexadecimal characters of the DevAddr.")
+        if re.fullmatch(r"[0-9a-f]{32}", nwk_key) is None:
+            raise ValueError("Enter the 32 hexadecimal characters of the NwkSKey.")
+        if re.fullmatch(r"[0-9a-f]{32}", app_key) is None:
+            raise ValueError("Enter the 32 hexadecimal characters of the AppSKey.")
+        if lorawan11 and re.fullmatch(r"[0-9a-f]{32}", fnwksint_key) is None:
+            raise ValueError("Enter the 32 hexadecimal characters of the FNwkSIntKey.")
+        if snwksint_key and re.fullmatch(r"[0-9a-f]{32}", snwksint_key) is None:
+            raise ValueError("Enter the 32 hexadecimal characters of the SNwkSIntKey.")
+        if join_eui is not None and re.fullmatch(r"[0-9A-F]{16}", join_eui) is None:
+            raise ValueError("Enter the 16 hexadecimal characters of the JoinEUI, or leave it empty.")
+        if profile is None and model:
+            profile = self._profile_for_model(model)
+        if profile is not None and profile not in self._profile_catalog():
+            raise ValueError("Unknown LoRaWAN device profile.")
+        async with self._lock:
+            if dev_eui in self._data.get("devices", {}):
+                raise ValueError("This device is already added.")
+            data = deepcopy(self._data)
+            active = {"address": int(dev_addr, 16), "nwk_key": nwk_key, "app_key": app_key, "fcnt": -1}
+            if lorawan11:
+                active["lorawan11"] = True
+                active["fnwksint_key"] = fnwksint_key
+                if snwksint_key:
+                    active["snwksint_key"] = snwksint_key
+            device = data.setdefault("devices", {})[dev_eui] = {
+                "join_eui": join_eui, "root_key": app_key, "gateway": "", "nonces": [],
+                "abp": True, "listen_only": True, "active": active}
+            if dev_eui.startswith(YOLINK_OUI):
+                device["vendor"] = "yolink"
+            if profile is not None:
+                device["profile"] = profile
+            if model:
+                device["device_type"] = str(model)
+            await self._commit(data)
+        self._changed()
+
+    def unadopted_candidates(self, frames) -> list[dict]:
+        """Heard uplink DevAddrs that match no adopted (or offered) session, newest first, capped at 50.
+
+        An ABP device (YoLink) never joins, so RadioHA hears its DevAddr in the clear but holds no keys for it.
+        The onboarding panel lists these so such a device can be adopted by its AppKey (adopt_by_key). 'frames' is
+        the heard-traffic pool (lorawan_traffic packet dicts); the manager stays decoupled from the hub.
+
+        A heard data uplink carries only a DevAddr, never the DevEUI whose OUI names the maker, so 'vendor' is
+        always None here and the panel shows these as "Unknown LoRaWAN". A device earns the YoLink tag only once
+        it is adopted and its DevEUI OUI is known (async_register_abp sets vendor="yolink").
+        """
+        known = {session["address"] for device in self._data.get("devices", {}).values()
+                 for stage in ("active", "offered") if (session := device.get(stage)) is not None}
+        groups: dict[str, dict] = {}
+        for packet in frames or ():
+            if packet.get("dir") != "up":
+                continue
+            frame = packet.get("frame") or {}
+            dev_addr = frame.get("dev_addr")
+            if not dev_addr or "fcnt" not in frame:
+                continue
+            try:
+                address = int(dev_addr, 16)
+            except ValueError:
+                continue
+            if address in known:
+                continue
+            at = packet.get("at") or 0
+            seen = [copy.get("gateway") for copy in packet.get("gateways", []) if copy.get("gateway")]
+            group = groups.get(dev_addr)
+            if group is None:
+                group = groups[dev_addr] = {"dev_addr": dev_addr, "fcnt": frame["fcnt"], "frames": 0,
+                                            "rssi": None, "gateways": set(), "last_seen": 0, "frequency_hz": None,
+                                            "vendor": None}
+            group["frames"] += 1
+            group["gateways"].update(seen)
+            if at >= group["last_seen"]:
+                copies = packet.get("gateways") or []
+                group.update(fcnt=frame["fcnt"], last_seen=at, frequency_hz=packet.get("frequency_hz"),
+                             rssi=copies[0].get("rssi") if copies else None)
+        rows = sorted(groups.values(), key=lambda row: row["last_seen"], reverse=True)[:50]
+        for row in rows:
+            row["gateways"] = len(row["gateways"])
+        return rows
+
+    async def adopt_by_key(self, dev_eui: str, app_key: str, *, device_type: str | None = None,
+                           join_eui: str | None = None, model: str | None = None, frames=None) -> dict:
+        """Adopt an ABP device (YoLink) that RadioHA has heard but cannot tie to a DevEUI.
+
+        RadioHA hears the device's uplinks in the clear (DevAddr visible) but holds no keys, so it cannot decrypt
+        them. The user retrieves the AppKey with an external tool; this scans the heard-traffic pool for an uplink
+        whose MIC that key authenticates, which reveals the DevAddr, then registers the device ABP with it. For
+        YoLink the NwkSKey and AppSKey are both the AppKey. 'frames' is the heard-traffic pool (an iterable of
+        lorawan_traffic packet dicts), passed in so the manager stays decoupled from the hub. Only the low 16 bits
+        of the frame counter are on the air; the full counter is reconstructed by trying high halves in turn. The
+        AppKey hex is never logged or returned.
+        """
+        dev_eui = re.sub(r"[\s:-]", "", dev_eui or "").upper()
+        app_key = re.sub(r"[\s:-]", "", app_key or "").lower()
+        join_eui = re.sub(r"[\s:-]", "", join_eui).upper() if join_eui else None
+        if (re.fullmatch(r"[0-9A-F]{16}", dev_eui) is None or re.fullmatch(r"[0-9a-f]{32}", app_key) is None
+                or (join_eui is not None and re.fullmatch(r"[0-9A-F]{16}", join_eui) is None)):
+            return {"adopted": False, "dev_eui": dev_eui, "reason": "bad_key"}
+        if dev_eui in self._data.get("devices", {}):
+            return {"adopted": False, "dev_eui": dev_eui, "reason": "already_added"}
+        key = bytes.fromhex(app_key)
+        known = {session["address"] for device in self._data.get("devices", {}).values()
+                 for stage in ("active", "offered") if (session := device.get(stage)) is not None}
+        matched: dict[str, int] = {}
+        had_uplinks = False
+        groups: dict[str, list] = {}
+        for packet in frames or ():
+            if packet.get("dir") != "up":
+                continue
+            frame = packet.get("frame") or {}
+            dev_addr = frame.get("dev_addr")
+            if not dev_addr or "fcnt" not in frame:
+                continue
+            try:
+                address = int(dev_addr, 16)
+                payload = bytes.fromhex(packet["data"])
+            except (KeyError, ValueError):
+                continue
+            if len(payload) < 12 or address in known:
+                continue
+            # A frame from a testable, not-yet-adopted address. (Frames from already-adopted addresses are
+            # skipped above and do not count, so a pool holding only those yields "no_frames", not "no_match".)
+            had_uplinks = True
+            groups.setdefault(dev_addr, []).append((payload[:-4], payload[-4:], frame["fcnt"]))
+        for dev_addr, uplinks in groups.items():
+            # Only the low 16 bits of the counter are on the air; _data_mic needs the full 32. A device
+            # power-cycled during the key read restarts its counter low, so the high half is 0 — try that for
+            # every heard frame first (one CMAC each). Only if none match does a device with a high lifetime
+            # counter need the full 16-bit high-half search, done once on its newest frame and short-circuited
+            # on the first hit. _data_mic is called directly to bypass _uplink_counter's FCnt-gap guard.
+            hits = sum(1 for body, mic, fcnt16 in uplinks
+                       if compare_digest(mic, _data_mic(key, body, fcnt16, 0)))
+            if not hits:
+                body, mic, fcnt16 = uplinks[-1]
+                if any(compare_digest(mic, _data_mic(key, body, fcnt16 + (high << 16), 0))
+                       for high in range(1, 0x10000)):
+                    hits = 1
+            if hits:
+                matched[dev_addr] = hits
+        if not had_uplinks:
+            return {"adopted": False, "dev_eui": dev_eui, "reason": "no_frames"}
+        if not matched:
+            return {"adopted": False, "dev_eui": dev_eui, "reason": "no_match"}
+        if len(matched) > 1:
+            return {"adopted": False, "dev_eui": dev_eui, "reason": "multiple_matches"}
+        dev_addr, frames_matched = next(iter(matched.items()))
+        # device_type is a free label from the key tool (e.g. "YS7804 YoLink"); its model token auto-selects a
+        # decoder when the catalog has one (async_register_abp -> _profile_for_model), and it is kept for display.
+        # (This 1.0.x-MIC adoption path matches only single-key devices; a 1.1 YoLink is registered with its
+        # derived keys via async_register_abp(lorawan11=True) instead.)
+        await self.async_register_abp(dev_eui, dev_addr, nwk_key=app_key, app_key=app_key, join_eui=join_eui,
+                                      model=model or (device_type.split()[0] if device_type else None))
+        if device_type:
+            async with self._lock:
+                data = deepcopy(self._data)
+                device = data.get("devices", {}).get(dev_eui)
+                if device is not None:
+                    device["device_type"] = str(device_type)
+                    await self._commit(data)
+        return {"adopted": True, "dev_eui": dev_eui, "dev_addr": dev_addr, "frames_matched": frames_matched}
+
     def _log(self, dev_eui: str, kind: str, **fields) -> None:
         """Remember a frame for the device's frame log."""
         log = self._frames.get(dev_eui)
@@ -810,7 +1003,9 @@ class JoinManager:
                 "class_c": bool(device.get("class_c")), "max_bytes": lorawan_codec.MAX_DOWNLINK,
                 "uplink_counter": session["fcnt"], "downlink_counter": session.get("next_down_counter", 0),
                 "dev_addr": f"{session['address']:08X}", "join_eui": device.get("join_eui"),
-                "joins": len(device.get("nonces", []))}
+                "joins": len(device.get("nonces", [])),
+                "reset_seen": device.get("reset_seen"),
+                "reprovision_mode": self._reprovision_mode(device)}
 
     @staticmethod
     def _command_done(command: dict) -> bool:
@@ -905,6 +1100,62 @@ class JoinManager:
             await self._commit(data)
         self._log(dev_eui, "counters_reset")
 
+    async def _note_reset_seen(self, dev_eui: str, request: JoinRequest, eui: str) -> None:
+        """Record that a private device was heard re-joining on the open key, so its card can offer a reset. This is
+        only a hint, never an action: the open key is public, so the join could be anyone who knows the DevEUI."""
+        async with self._lock:
+            data = deepcopy(self._data)
+            device = data.get("devices", {}).get(dev_eui)
+            if device is None or device["root_key"] == OPEN_KEY.hex():
+                return
+            previous = device.get("reset_seen")
+            device["reset_seen"] = {"at": time.time(), "gateway": self._key(eui), "nonce": request.nonce}
+            if not previous or time.time() - previous.get("at", 0) > 300:
+                _event(device, dev_eui, "Heard a join on the open key for this device, which holds a private key. If "
+                       "you reset or reflashed it, re-provision it; otherwise ignore this - the open key is public.",
+                       warn=True)
+            await self._commit(data)
+        self._changed()
+        self._log(dev_eui, "reset_seen", gateway=self._key(eui), nonce=request.nonce)
+
+    async def async_reprovision(self, dev_eui: str) -> None:
+        """Accept that this device was reset: drop its private key back to the open key and clear its join nonces,
+        keeping its history and entities. It agrees a new key over the air on its next join. Do this only for a
+        device you reset yourself - the open key is public, so a device re-joining on it could be anyone who knows
+        the DevEUI."""
+        async with self._lock:
+            data = deepcopy(self._data)
+            device = data.get("devices", {}).get(dev_eui)
+            if device is None:
+                raise ValueError("Unknown LoRaWAN device.")
+            device["root_key"] = OPEN_KEY.hex()
+            device.pop("key_origin", None)
+            device.pop("key_exchange", None)
+            device["nonces"] = []
+            device.pop("reset_seen", None)
+            _event(device, dev_eui, "Re-provisioned after a reset: back on the open key to agree a new key")
+            await self._commit(data)
+        self._heard.pop(dev_eui, None)
+        self._changed()
+        self._log(dev_eui, "reprovisioned")
+
+    async def async_set_reprovision_mode(self, dev_eui: str, mode: str) -> None:
+        """Choose how a reset of this device is handled: 'manual' (secure, the default: a reset is a button the user
+        presses) or 'auto' (insecure: RadioHA re-provisions it by itself)."""
+        if mode not in ("manual", "auto"):
+            raise ValueError("Choose manual or automatic re-provisioning.")
+        async with self._lock:
+            data = deepcopy(self._data)
+            device = data.get("devices", {}).get(dev_eui)
+            if device is None:
+                raise ValueError("Unknown LoRaWAN device.")
+            if mode == "auto":
+                device["reprovision_mode"] = "auto"
+            else:
+                device.pop("reprovision_mode", None)
+            await self._commit(data)
+        self._changed()
+
     async def _send_class_c(self, dev_eui: str) -> None:
         """Send the command in hand now, in the window a Class C device keeps open."""
         try:
@@ -977,6 +1228,19 @@ class JoinManager:
             else:
                 catalog[key] = {**catalog.get(key, {}), **change}
         return catalog
+
+    def _profile_for_model(self, model: str | None) -> str | None:
+        """The catalog profile key whose model matches (case-insensitively), preferring one with a built-in
+        decoder. The key is not derivable from the model (each vendor names its keys its own way), so the
+        catalog's model field is scanned. This lets a device's reported model number auto-select its decoder
+        at adoption."""
+        if not model:
+            return None
+        want = model.strip().casefold()
+        matches = [key for key, entry in self._profile_catalog().items()
+                   if (entry.get("model") or "").casefold() == want]
+        native = [key for key in matches if key in PROFILES]
+        return (native or matches or [None])[0]
 
     def profile_library(self) -> list[dict]:
         entries = []
@@ -1134,6 +1398,7 @@ class JoinManager:
         return {"profile": profile_id, "profiles": {
                     entry["id"]: f"{entry['manufacturer']} {entry['name']} ({entry['model']})" for entry in catalog
                 }, "deployment_notes": profile_entry.get("deployment_notes", ""),
+                "model": profile_entry.get("model") or device.get("device_type"),
                 "decoded": device.get("formatter_values", {}), "formatter_error": device.get("formatter_error"),
                 "formatter_encoder": has_encoder,
                 "formatter_request": command_view,
@@ -1145,6 +1410,8 @@ class JoinManager:
                 "location": self._location_view(device),
                 "events": device.get("events", [])[::-1],
                 "device_status": self.device_status(dev_eui),
+                "reset_seen": device.get("reset_seen"),
+                "reprovision_mode": self._reprovision_mode(device),
                 "readings": readings, "interval": {
                     "min": interval.minimum_minutes, "max": interval.maximum_minutes,
                     "request": interval_request,
@@ -1567,9 +1834,15 @@ class JoinManager:
             if not link and (_us915_channel(reception.frequency_hz) is None or reception.data_rate not in _UPLINK_DR):
                 return False
             device = self._data.get("devices", {}).get(request.dev_eui)
-            if device and (device["join_eui"] not in (None, request.join_eui) or request.nonce in device["nonces"]
-                           or self._join_key(device, request) is None):
-                return False
+            if device:
+                disposition = self._join_disposition(device, request)
+                if disposition == "reject":
+                    return False
+                if disposition == "reprovision" and self._reprovision_mode(device) != "auto":
+                    # Back on the public open key: the device was reset and lost its agreed key. Never act on this by
+                    # itself (anyone who knows the DevEUI could send it) - surface a reset button for the user instead.
+                    self._spawn(self._note_reset_seen(request.dev_eui, request, eui))
+                    return False
             heard = HeardJoin(request, eui, reception, time.time(), time.monotonic(), sub_band)
             if device:
                 self._log(request.dev_eui, "join_request", gateway=self._key(eui), rssi=reception.rssi, snr=reception.snr,
@@ -1656,6 +1929,42 @@ class JoinManager:
         return None
 
     @staticmethod
+    def _reprovision_mode(device: dict) -> str:
+        """How a device that was reset (lost its agreed key) is let back in. 'manual' (default, secure): a reset is
+        only ever a button the user presses. 'auto' (insecure): RadioHA re-provisions it by itself - convenient, but
+        the open key is public, so anyone who knows the DevEUI could trigger it."""
+        return "auto" if device.get("reprovision_mode") == "auto" else "manual"
+
+    def _join_disposition(self, device: dict, request: JoinRequest) -> str:
+        """How to treat a join request from a device RadioHA already holds.
+
+        'ok'          - its current key and a nonce not seen before: a normal join.
+        'nonce_heal'  - its current key, but a nonce older than the highest it has used: the device kept its key but
+                        its join counter went backwards (it lost the counter in a reset). Safe to accept: a replay
+                        only forces a fresh session, never reuses keys, so the worst case is a nuisance. Healed
+                        silently. A repeat of the latest nonce is a plain resend, not this, and is left to 'reject'.
+        'reprovision' - no current key matches, but the public open key does, and the device is on a private key.
+                        It was reset and lost the key it had agreed over the air. The open key proves nothing (it is
+                        public), so this is never automatic unless reprovision_mode is 'auto'.
+        'reject'      - a different network, or a key or nonce that is none of the above.
+        """
+        if device["join_eui"] not in (None, request.join_eui):
+            return "reject"
+        if self._join_key(device, request) is not None:
+            if request.nonce not in device["nonces"]:
+                return "ok"
+            return "nonce_heal" if device["nonces"] and request.nonce < max(device["nonces"]) else "reject"
+        if device["root_key"] != OPEN_KEY.hex() and request.authentic(OPEN_KEY):
+            return "reprovision"
+        return "reject"
+
+    def _join_allowed(self, device: dict, request: JoinRequest) -> bool:
+        """Whether a join request should be answered now, given how the device handles a reset."""
+        disposition = self._join_disposition(device, request)
+        return disposition in ("ok", "nonce_heal") or (disposition == "reprovision"
+                                                        and self._reprovision_mode(device) == "auto")
+
+    @staticmethod
     def _key_exchange(device: dict, body: bytes) -> bytes | None:
         """Answer a device's key-exchange request. Only a device still on the open key may ask."""
         if device["root_key"] != OPEN_KEY.hex() or len(body) != 33 or body[0] != 0x01:
@@ -1679,9 +1988,8 @@ class JoinManager:
         request = heard.request
         dev_eui = request.dev_eui
         device = self._data.get("devices", {}).get(dev_eui)
-        if (self._closed or dev_eui in self._joining or not device or time.monotonic() - heard.received >= 5.75
-                or device["join_eui"] not in (None, request.join_eui) or request.nonce in device["nonces"]
-                or self._join_key(device, request) is None):
+        if (self._closed or dev_eui in self._joining or not device
+                or time.monotonic() - heard.received >= 5.75 or not self._join_allowed(device, request)):
             return
         self._joining.add(dev_eui)
         self._spawn(self._send_accept(heard))
@@ -1792,6 +2100,25 @@ class JoinManager:
                     return
                 data = deepcopy(self._data)
                 device = data["devices"][dev_eui]
+                disposition = self._join_disposition(device, request)
+                if not (disposition in ("ok", "nonce_heal")
+                        or (disposition == "reprovision" and self._reprovision_mode(device) == "auto")):
+                    return
+                if disposition == "reprovision":
+                    # Insecure auto-heal: the device was reset, so drop it back to the open key and let it agree a
+                    # new one. The user turned this on for this device, knowing the open key is public.
+                    device["root_key"] = OPEN_KEY.hex()
+                    device.pop("key_origin", None)
+                    device.pop("key_exchange", None)
+                    device["nonces"] = []
+                    device.pop("reset_seen", None)
+                    _event(device, dev_eui, "Re-provisioned automatically after a reset: back on the open key to "
+                           "agree a new key", warn=True)
+                elif disposition == "nonce_heal":
+                    device["nonces"] = []
+                    device.pop("reset_seen", None)
+                    _event(device, dev_eui, f"Accepted a join with a reused nonce ({request.nonce}): the device kept "
+                           "its key but lost its join counter", warn=True)
                 nonce = data.get("next_join_nonce", 0)
                 if nonce >= 1 << 24:
                     self._status(dev_eui, "ready", "Network join nonce space is exhausted.")
@@ -2009,7 +2336,11 @@ class JoinManager:
                     application = None
                     request_id = None
                 uses_adr = bool(payload[5] & 0x80)
-                can_send = dev_eui not in self._downlinks and time.monotonic() - received < 1.75
+                # A listen-only device (a single-channel "lite" gateway, or an ABP device such as YoLink that only ever
+                # transmits) is never answered: no acknowledgement, no MAC options, no ADR or power change. RadioHA
+                # listens where the device already talks and never asks it to change rate or channel.
+                can_send = (dev_eui not in self._downlinks and time.monotonic() - received < 1.75
+                            and not device.get("listen_only"))
                 if not repeat and can_send:
                     if observation["at"] - session.get("status_asked", 0) >= _STATUS_INTERVAL_S and len(options) < 15:
                         options += b"\x06"

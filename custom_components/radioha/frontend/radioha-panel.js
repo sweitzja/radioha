@@ -112,6 +112,16 @@
     esphome_radio: { label: "ESPHome", description: "Sensor nodes reporting over ESP-NOW or raw LoRa",
       steps: ["Install the RadioHA reporter package on the node and provision its key in Home Assistant.", "Power on or restart the node to send its sensor catalog."] },
     lorawan: { label: "LoRaWAN", description: "Class A devices that join with an AppKey" },
+    lorawan_sc: { label: "Single-channel LoRaWAN", description: "YoLink Compatible and other ABP devices on one fixed channel, read by a LilyGO or Heltec" },
+  };
+  const YOLINK_OUI = "D88B4C";
+  // Why a paste could not be adopted yet. The backend matches the key to a heard uplink's MIC to learn the address.
+  const ADOPT_REASONS = {
+    no_frames: "No uplink from this device has been heard yet. Trigger it (YoLink Compatible sensors send on motion or on a timer) or wait a moment, then adopt again.",
+    no_match: "The pasted key did not match any uplink RadioHA has heard. Check that the key tool read this device, wait for a fresh uplink, then try again.",
+    multiple_matches: "More than one heard device matched this key, so RadioHA can’t tell them apart. Remove the duplicate, then try again.",
+    already_added: "This device is already added.",
+    bad_key: "The key in the pasted config isn’t a valid 32-character key. Re-copy it from the key tool.",
   };
 
   const CSS = `
@@ -155,6 +165,8 @@
   .nm div{display:flex;flex-direction:column;line-height:1.25}
   .st{display:inline-block;padding:2px 9px;border-radius:5px;font-size:12px;font-weight:500;background:var(--line)}
   .st.on{background:rgba(245,166,35,.18);color:var(--warn)} .st.act{background:rgba(31,143,255,.16);color:var(--acc)}
+  .reset-alert{display:inline-block;width:17px;height:17px;line-height:17px;text-align:center;border-radius:50%;background:var(--bad);color:#fff;font-weight:800;font-size:12px;cursor:help;vertical-align:middle}
+  .reset-banner{border:1px solid var(--bad);background:rgba(255,82,82,.10);border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:13px;line-height:1.4;display:flex;flex-direction:column;gap:6px} .reset-banner strong{color:var(--bad)} .reset-banner .btn.danger{align-self:flex-start;margin-top:2px}
   .sig{display:inline-flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
   .link-status{display:inline-flex;align-items:center;gap:6px}
   .battery-status{display:inline-flex;flex:none;cursor:help}
@@ -166,6 +178,15 @@
   .sys{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.3px;border-radius:5px;padding:2px 8px;border:1px solid currentColor}
   .sys.caseta{color:#1f8fff} .sys.wtag{color:#b67cff} .sys.other{color:var(--mut)}
   .sys.espnow{color:#12a594;line-height:1.15;padding:3px 8px;text-align:center} .sys.espnow b,.sys.espnow small{display:block} .sys.espnow b{font-weight:600} .sys.espnow small{font-size:9.5px;font-weight:500;letter-spacing:.2px;white-space:nowrap}
+  .tag{display:inline-block;font-size:10px;font-weight:600;letter-spacing:.3px;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:middle;border:1px solid currentColor;white-space:nowrap}
+  .tag.likely-yolink{color:#f5a623} .tag.unverified{color:var(--mut)}
+  .badge{display:inline-block;font-size:9.5px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:middle;background:rgba(255,82,82,.16);color:var(--bad)}
+  .lw-cand{margin-top:12px} .lw-cand th{cursor:default} .lw-cand-act{white-space:nowrap} .lw-cand-act .chip{margin:2px 4px 2px 0;vertical-align:middle} .lw-cand-act a.chip{display:inline-block;text-decoration:none}
+  .lw-cand-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;padding:12px 14px 2px}
+  .lw-cand-head h3{margin:0;font-size:14px;font-weight:600} .lw-cand-head .note{margin:0}
+  .disclaimer{font-size:11px;font-style:italic}
+  .cfg textarea{width:100%;background:var(--primary-background-color);border:1px solid var(--line);border-radius:6px;color:inherit;padding:6px 9px;font:inherit;outline:none;min-height:70px;resize:vertical}
+  .cfg textarea:focus{border-color:var(--acc)} .cfg textarea.mono{font-family:"Roboto Mono",Consolas,monospace;font-size:12px}
   .sig{cursor:help}
   .go{background:none;border:1px solid var(--line);color:var(--acc);border-radius:6px;width:30px;height:28px;display:inline-grid;place-items:center;cursor:pointer;padding:0}
   .go .ic{width:16px;height:16px;fill:currentColor}
@@ -439,6 +460,8 @@
       this._airClient = Math.random().toString(36).slice(2) + Date.now().toString(36);
       this._pair = null; this._deviceGateway = new Map(); this._deviceCheck = new Map(); this._unpair = null;
       this._joins = [];
+      this._candidates = [];
+      this._hideUnadopted = this._hideUnadoptedPref();
       this._powerOptions = {};
       this._profileCatalog = null;
       this._profileEditor = null;
@@ -488,6 +511,7 @@
         snap.gateways.forEach((g) => this._gateways.set(g.key, g));
         this._packets = snap.packets.slice().reverse();
         this._joins = snap.lorawan_joins || [];
+        this._candidates = snap.lorawan_candidates || [];
         this._setPending(snap.pending_gateways);
         this._pluginProblems = snap.plugin_problems || [];
         this._powerOptions = snap.power_options || {};
@@ -512,6 +536,7 @@
         return;
       }
       if (m.lorawan_joins) this._joins = m.lorawan_joins;
+      if (m.lorawan_candidates) this._candidates = m.lorawan_candidates;
       if (m.pending_gateways) { this._setPending(m.pending_gateways); this._gwForce = true; }
       (m.removed_gateways || []).forEach((key) => { this._gateways.delete(key); this._gwForce = true; });
       if (this._gwWiz && (m.pending_gateways || m.gateways?.length)) this._renderGwWiz();
@@ -548,7 +573,8 @@
         <div class="wrap"><div class="tiles" id="tiles"></div>
           <div class="tabs" id="tabs"></div>
           <div id="devices"><div class="bar"><input id="q" placeholder="Search name, area, type or radio ID">
-            <span id="chips"></span></div><div class="panel scroll"><table><thead id="dh"></thead><tbody id="db"></tbody></table></div>
+            <span id="chips"></span><span class="sp"></span><button class="chip" id="toggle-unadopted" type="button" aria-pressed="false">Show unadopted</button></div><div class="panel scroll"><table><thead id="dh"></thead><tbody id="db"></tbody></table></div>
+            <div id="lw-candidates"></div>
             <div class="note">Hover a signal indicator to see signal strength at each gateway. Click a row for details.</div></div>
           <div id="gateways" class="cards"></div>
           <div id="packets"><div class="bar"><button class="chip" id="pause"></button><span class="note" style="margin:0">Newest first. Identical packets heard by several gateways are merged.</span></div>
@@ -560,6 +586,7 @@
         <dialog id="profile-library" aria-labelledby="profile-title"></dialog>`;
       const $ = (id) => r.getElementById(id);
       $("q").addEventListener("input", (e) => { this._q = e.target.value.toLowerCase(); this._render(); });
+      $("toggle-unadopted").addEventListener("click", () => { this._hideUnadopted = this._hideUnadoptedPref(!this._hideUnadopted); this._render(); });
       $("add-device").addEventListener("click", () => { this._pair = { step: "tech" }; this._renderPair(); });
       $("open-profile-library").addEventListener("click", () => this._openProfileLibrary());
       $("profile-library").addEventListener("close", () => { this._profileEditor = null; });
@@ -587,11 +614,17 @@
       $("gw-wizard").addEventListener("close", () => { clearInterval(this._gwWizTimer); this._gwWiz = null; });
       $("pair").addEventListener("submit", (e) => {
         if (e.target.matches("[data-join-register]")) { e.preventDefault(); this._registerJoin(e.target); return; }
+        if (e.target.matches("[data-abp-adopt]")) { e.preventDefault(); this._adoptByKey(e.target); return; }
+        if (e.target.matches("[data-abp-register]")) { e.preventDefault(); this._registerAbp(e.target); return; }
         if (!e.target.matches("[data-join-approval]")) return;
         e.preventDefault();
         this._approveJoin(e.target);
       });
       $("pair").addEventListener("input", (e) => {
+        if (e.target.id === "abp-dev-eui") {
+          const hint = this.shadowRoot.getElementById("abp-yolink-hint");
+          if (hint) hint.hidden = !e.target.value.replace(/[\s:-]/g, "").toUpperCase().startsWith(YOLINK_OUI);
+        }
         if (e.target.id === "join-profile-search") this._fillJoinProfiles(e.target.form);
         if (e.target.id === "lorawan-app-key" && e.target.hasAttribute("aria-invalid")) {
           e.target.removeAttribute("aria-invalid");
@@ -620,6 +653,10 @@
       db.addEventListener("click", (e) => { const go = e.target.closest(".go"); if (go) { this._go(go); return; } const tr = e.target.closest("tr"); if (tr && tr.dataset.k) { this._sel = this._sel === tr.dataset.k ? null : tr.dataset.k; this._drawerKey = null; this._render(); } });
       db.addEventListener("mousemove", (e) => { const sig = e.target.closest(".sig"), tr = sig && sig.closest("tr"); if (tr && tr.dataset.k) this._showTip(tr.dataset.k, e); else this._hideTip(); });
       db.addEventListener("mouseleave", () => this._hideTip());
+      $("lw-candidates").addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-adopt-cand]");
+        if (b) { this._pair = { step: "instructions", tech: "lorawan_sc", gateway: null, addr: b.dataset.addr || null }; this._renderPair(); }
+      });
       $("drawer").addEventListener("click", (e) => {
         const save = e.target.closest("[data-device-field-save]");
         if (save) {
@@ -789,9 +826,16 @@
 
     // LoRaWAN messages carried by ESP-NOW rather than a LoRa radio: last heard in the 2.4 GHz band.
     _overEspnow(d) { return d.protocol === "lorawan" && d.last_frequency_hz >= 2.4e9 && d.last_frequency_hz <= 2.5e9; }
+    // A LoRaWAN device whose DevEUI starts with the YoSmart OUI is probably a YoLink unit, though we cannot be sure.
+    _likelyYolink(d) {
+      if (d.protocol !== "lorawan") return false;
+      const eui = String(d.dev_eui || (d.key && d.key.startsWith("lorawan:") ? d.key.slice("lorawan:".length) : "")).replace(/[\s:-]/g, "").toUpperCase();
+      return eui.startsWith(YOLINK_OUI);
+    }
     _sysHtml(d) { const s = d.system || "Other";
-      if (this._overEspnow(d)) return `<span class="sys espnow" title="LoRaWAN joining and encryption, carried over ESP-NOW on 2.4 GHz"><b>LoRaWAN</b><small>over ESP-NOW</small></span>`;
-      return `<span class="sys ${s === "Caseta" ? "caseta" : s === "WirelessTag" ? "wtag" : "other"}">${esc(s)}</span>`; }
+      const likely = this._likelyYolink(d) ? ` <span class="tag likely-yolink" title="DevEUI prefix ${YOLINK_OUI} is registered to YoSmart (YoLink). Unverified.">Likely YoLink</span>` : "";
+      if (this._overEspnow(d)) return `<span class="sys espnow" title="LoRaWAN joining and encryption, carried over ESP-NOW on 2.4 GHz"><b>LoRaWAN</b><small>over ESP-NOW</small></span>${likely}`;
+      return `<span class="sys ${s === "Caseta" ? "caseta" : s === "WirelessTag" ? "wtag" : "other"}">${esc(s)}</span>${likely}`; }
     _goHtml(d) {
       const arrow = '<svg viewBox="0 0 24 24" class="ic"><path d="M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7ZM19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7h-2v7Z"/></svg>';
       if (d.ha_device_id) return `<button class="go" data-d="${esc(d.ha_device_id)}" title="Go to device" aria-label="Go to device">${arrow}</button>`;
@@ -1267,6 +1311,15 @@
         return localStorage.getItem(name) === "1";
       } catch (e) { return false; }
     }
+    _hideUnadoptedPref(set) {
+      // "Hide unadopted" state, remembered in this browser. Defaults on so newly heard, un-added radios stay out of the way.
+      const name = "radioha-hide-unadopted";
+      try {
+        if (set === true) localStorage.setItem(name, "1"); else if (set === false) localStorage.setItem(name, "0");
+        const value = localStorage.getItem(name);
+        return value === null ? true : value === "1";
+      } catch (e) { return set !== false; }
+    }
     _airWatchAsk(key, mhz) {
       // Watching another channel takes the radio away from its devices: say so and ask first.
       const g = this._gateways.get(key);
@@ -1629,6 +1682,7 @@
           this._renderPair();
           this._loadJoinProfiles();
           return;
+        case "sc_tune": this._scTune(p.gateway); return;
         case "watch": p.started = this.now(); break;
         case "settings":
           this._pair = null; this.shadowRoot.getElementById("pair").close(); this._tab = "gateways"; this._gwToggleConfig(p.gateway, true); this._render();
@@ -1685,6 +1739,106 @@
         }).join("") || `<p class="note">Press the sensor’s User button to capture a join request.</p>`}</div>
         ${canApprove ? `<div class="wt-actions"><button class="chip" data-pair="register">Add a device from its label</button></div>` : ""}`;
     }
+    async _scTune(key) {
+      const p = this._pair;
+      if (!key || p?.scTuning) return;
+      p.scTuning = true;
+      this._renderPair();
+      try {
+        await this._hass.callWS({ type: "radioha/gateway/configure", key, protocol: "lorawan_sc" });
+      } catch (e) {
+        window.alert(e.message || "Could not switch the gateway to the single YoLink Compatible channel.");
+      } finally {
+        if (this._pair === p) { p.scTuning = false; this._renderPair(); }
+      }
+    }
+    _singleChannelHtml(p, g) {
+      const c = g ? this._gwConfig(g) : null;
+      const onChannel = c && c.protocol === "lorawan_sc";
+      const freq = c && onChannel ? c.frequency : "910.3";
+      const tune = !g ? "" : onChannel
+        ? `<div class="msg" role="note"><b>${esc(g.name)}</b> is listening on ${esc(freq)} MHz (SF7, single channel).</div>`
+        : `<div class="note">${esc(g.name)} is set to another system. Point it at the single YoLink Compatible channel to hear these devices.</div>
+           <div class="wt-actions"><button class="btn" data-pair="sc_tune">Listen on 910.3 MHz (single channel)</button></div>`;
+      const added = p.added ? `<div class="msg" role="status"><b>${esc(p.added)}</b> added. It will appear once it is heard on the channel.</div>` : "";
+      const adopted = p.adopted ? `<div class="msg ok" role="status"><b>${esc(p.adopted.dev_eui)}</b> adopted${p.adopted.dev_addr ? ` as DevAddr <span class="mono">${esc(p.adopted.dev_addr)}</span>` : ""}. RadioHA decrypts its uplinks from now on.</div>` : "";
+      const picked = p.addr ? `<div class="msg" role="note">You picked the device heard at DevAddr <span class="mono">${esc(p.addr)}</span>. Get its keys, then paste below to adopt — RadioHA matches the key to an uplink it already heard.</div>` : "";
+      return `<p>Add a device by its session keys. It never joins; RadioHA decrypts its uplinks from the first one it hears, and never asks it to change rate or channel.</p>
+        ${picked}${tune}${added}${adopted}
+        <div class="wt-actions"><a class="btn" href="https://sweitzja.github.io/radioha/yolink/?ha=1" target="_blank" rel="noopener noreferrer">Retrieve keys (opens the key tool)</a></div>
+        <form data-abp-adopt class="cfg" autocomplete="off">
+          <label for="abp-adopt-config">Paste YoLink-Compatible config</label>
+          <textarea id="abp-adopt-config" name="config" class="mono" rows="4" autocapitalize="off" spellcheck="false" placeholder='{"radioha":"yolink-compatible", ...}'></textarea>
+          <div class="note">Paste the configuration the key tool copied. RadioHA matches it against an uplink it has already heard to learn the address, so the device must have reported at least once (it sends on motion or on a timer). The config carries no address.</div>
+          <div class="msg" role="status" data-abp-adopt-msg hidden></div>
+          <div class="wt-actions"><button class="btn" type="submit">Adopt from pasted config</button></div></form>
+        <form data-abp-register class="cfg" autocomplete="off">
+          <h5>Or enter the keys by hand</h5>
+          <label for="abp-dev-eui">DevEUI</label><input id="abp-dev-eui" name="dev_eui" class="mono" type="text" maxlength="40" autocapitalize="off" spellcheck="false" required>
+          <div class="msg" role="note" id="abp-yolink-hint" hidden><b>YoLink Compatible device.</b> It is ABP and never joins, so RadioHA holds its session keys and decrypts from the first uplink. For YoLink Compatible the NwkSKey and AppSKey are both the AppKey.</div>
+          <label for="abp-dev-addr">DevAddr</label><input id="abp-dev-addr" name="dev_addr" class="mono" type="text" maxlength="20" autocapitalize="off" spellcheck="false" value="${esc(p.addr || "")}" required>
+          <label for="abp-nwk-key">NwkSKey</label><input id="abp-nwk-key" name="nwk_key" class="mono" type="text" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <label for="abp-app-key">AppSKey</label><input id="abp-app-key" name="app_key" class="mono" type="text" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <div class="note">8 characters for the DevAddr and 32 for each session key (0–9, A–F). Spaces, colons and dashes are allowed. For YoLink Compatible, enter the AppKey as both session keys.</div>
+          <label for="abp-join-eui">DevEUI’s JoinEUI (AppEUI), optional</label><input id="abp-join-eui" name="join_eui" class="mono" type="text" maxlength="40" autocapitalize="off" spellcheck="false">
+          <div class="msg err" role="status" data-join-error hidden></div>
+          <div class="wt-actions"><button class="btn" type="submit">Add device</button></div></form>
+        <div class="note disclaimer">YoLink is a trademark of YoSmart, Inc.; RadioHA is not affiliated with or endorsed by YoSmart. “YoLink Compatible” refers to radio interoperability only.</div>`;
+    }
+    async _registerAbp(form) {
+      const p = this._pair, f = form.elements, error = form.querySelector("[data-join-error]"), button = form.querySelector('button[type="submit"]');
+      if (p?.tech !== "lorawan_sc" || p.saving) return;
+      p.saving = button.disabled = true;
+      error.hidden = true;
+      try {
+        const result = await this._hass.callWS({ type: "radioha/lorawan/device/register_abp", dev_eui: f.dev_eui.value,
+          dev_addr: f.dev_addr.value, nwk_key: f.nwk_key.value, app_key: f.app_key.value, join_eui: f.join_eui.value || null });
+        f.nwk_key.value = f.app_key.value = "";
+        if (this._pair !== p) return;
+        this._joins = result.devices;
+        this._pair = { step: "instructions", tech: p.tech, gateway: p.gateway, added: f.dev_eui.value };
+        this._renderPair();
+      } catch (e) {
+        error.textContent = e.message || "Could not add the device.";
+        error.hidden = false;
+      } finally { p.saving = button.disabled = false; }
+    }
+    async _adoptByKey(form) {
+      // Paste the key tool's config packet. The backend matches its AppKey to a heard uplink's MIC to recover the DevAddr.
+      const p = this._pair, f = form.elements;
+      const msg = form.querySelector("[data-abp-adopt-msg]"), button = form.querySelector('button[type="submit"]');
+      if (p?.tech !== "lorawan_sc" || p.adopting) return;
+      const show = (text, ok) => { msg.textContent = text; msg.className = `msg ${ok ? "ok" : "err"}`; msg.hidden = false; };
+      const raw = (f.config.value || "").trim();
+      if (!raw) { show("Paste the configuration the key tool copied.", false); return; }
+      let packet;
+      try { packet = JSON.parse(raw); } catch (e) { show("That is not the config the key tool copies. Use Retrieve keys, copy there, then paste here.", false); return; }
+      if (!packet || typeof packet !== "object") { show("That is not the config the key tool copies. Use Retrieve keys, copy there, then paste here.", false); return; }
+      // Never surface the key hex: pull only the fields we forward, trimming separators.
+      const devEui = String(packet.dev_eui || "").replace(/[\s:-]/g, "");
+      const appKey = String(packet.app_key || "").replace(/[\s:-]/g, "");
+      const appEui = packet.app_eui ? String(packet.app_eui).replace(/[\s:-]/g, "")
+        : (packet.join_eui ? String(packet.join_eui).replace(/[\s:-]/g, "") : null);
+      const deviceType = packet.device_type ? String(packet.device_type) : null;
+      if (!devEui || !appKey) { show("The pasted config is missing its device ID or key. Re-copy it from the key tool.", false); return; }
+      p.adopting = button.disabled = true;
+      msg.hidden = true;
+      try {
+        const result = await this._hass.callWS({ type: "radioha/lorawan/device/adopt_by_key",
+          app_key: appKey, dev_eui: devEui, device_type: deviceType, app_eui: appEui });
+        if (this._pair !== p) return;
+        if (result.adopted) {
+          f.config.value = "";
+          this._joins = result.devices || this._joins;
+          this._pair = { step: "instructions", tech: p.tech, gateway: p.gateway, adopted: { dev_eui: result.dev_eui || devEui, dev_addr: result.dev_addr } };
+          this._renderPair();
+          return;
+        }
+        show(ADOPT_REASONS[result.reason] || "RadioHA could not adopt this device yet. Wait for it to send an uplink, then try again.", false);
+      } catch (e) {
+        show(e.message || "Could not adopt the device.", false);
+      } finally { p.adopting = false; button.disabled = false; }
+    }
     async _loadJoinProfiles() {
       const form = this.shadowRoot.querySelector("[data-join-approval],[data-join-register]");
       const status = form.querySelector("[data-join-profiles-status]");
@@ -1719,8 +1873,10 @@
       form.querySelector("[data-join-deployment-notes]").innerHTML = this._deploymentNotes(profile?.deployment_notes);
     }
     _clearAppKey() {
-      const input = this.shadowRoot.getElementById("lorawan-app-key");
-      if (input) input.value = "";
+      for (const id of ["lorawan-app-key", "abp-nwk-key", "abp-app-key", "abp-adopt-config"]) {
+        const input = this.shadowRoot.getElementById(id);
+        if (input) input.value = "";
+      }
     }
     async _approveJoin(form) {
       const p = this._pair;
@@ -1774,8 +1930,9 @@
           const espnow = c.entities?.espnow_ready || gw.radios?.espnow;
           const link = esphomeRadio ? (espnow ? (c.protocol === "makerfabs" ? "ESP-NOW and raw LoRa" : "ESP-NOW") : "Raw LoRa") : (c.protocol === p.tech ? channel : "Supports this technology · radio needs switching");
           return `<button data-pair="gateway" data-value="${esc(gw.key)}"><b>${esc(gw.name)}</b><small>${link}</small></button>`;
-        }).join("") || `<p class="note">No compatible RadioHA gateway has been discovered.</p>`}${makerfabs || esphomeRadio || p.tech === "lorawan" ? "" : `<button data-pair="gateway" data-value=""><b>Pair with the existing ${hub}</b><small>Continue with the manufacturer’s pairing steps</small></button>`}</div>`;
+        }).join("") || `<p class="note">No compatible RadioHA gateway has been discovered.</p>`}${makerfabs || esphomeRadio || p.tech === "lorawan" || p.tech === "lorawan_sc" ? "" : `<button data-pair="gateway" data-value=""><b>Pair with the existing ${hub}</b><small>Continue with the manufacturer’s pairing steps</small></button>`}</div>`;
       } else if (p.tech === "lorawan") body = this._joinHtml(p, g);
+      else if (p.tech === "lorawan_sc") body = this._singleChannelHtml(p, g);
       else {
         const config = g ? this._gwConfig(g) : null, listening = !g || esphomeRadio || config.protocol === p.tech;
         const network = hexSync(config?.sync);
@@ -1790,7 +1947,7 @@
           ${listening ? `<ol class="pair-list">${info.steps.map((step) => `<li>${esc(step)}</li>`).join("")}</ol><div class="wt-actions">${info.link ? `<a href="${info.link}" target="_blank" rel="noopener noreferrer">Open ${esc(info.owner)}</a>` : ""}${g && !p.started ? `<button class="btn" data-pair="watch">Watch for reports</button>` : ""}</div>${reports}` : `<div class="note">Switch this gateway to ${esc(info.label)} before watching for the paired device.</div><button class="btn" data-pair="settings">Open gateway setup</button>`}
           ${p.tech === "wirelesstag" && !p.started ? `<div class="note">Use one unassociated tag at a time.</div>` : ""}`;
       }
-      const title = p.tech === "lorawan" && (p.step === "instructions" || p.step === "approve_join") ? "LoRaWAN joins" : p.step === "register_join" ? "Add a LoRaWAN device" : p.step === "instructions" ? `${makerfabs ? "Find" : "Pair"} a ${esc(info.label)} device` : "Add device";
+      const title = p.tech === "lorawan" && (p.step === "instructions" || p.step === "approve_join") ? "LoRaWAN joins" : p.step === "register_join" ? "Add a LoRaWAN device" : p.tech === "lorawan_sc" && p.step === "instructions" ? "Single-channel LoRaWAN" : p.step === "instructions" ? `${makerfabs ? "Find" : "Pair"} a ${esc(info.label)} device` : "Add device";
       const html = `<div class="pair-head"><h2 id="pair-title">${title}</h2><button data-pair="close" class="pair-close" aria-label="Close">×</button></div>${body}${p.step !== "tech" ? `<div class="wt-actions"><button data-pair="back" class="chip">Back</button></div>` : ""}`;
       if (html !== this._pairHtml) { this._pairHtml = html; dialog.innerHTML = html; }
       if (!dialog.open) dialog.showModal();
@@ -2938,6 +3095,7 @@
       if (!state || state.key !== key) return;
       if (action === "refresh") { this._loadFrames(key); return; }
       if (action === "reset_counters" && !window.confirm("Accept this device's next report whatever its counter? Use this only after the device was reset or reflashed.")) return;
+      if (action === "reprovision" && !window.confirm("Re-provision this device?\n\nOnly do this if YOU just reset or reflashed it. A device re-joining on the open key could be anyone who knows its DevEUI — the open key is public. Re-provisioning drops this device back to the open key to agree a new one; its history and entities are kept.")) return;
       const msg = { type: "radioha/lorawan/device/downlink", key, action };
       if (action === "queue") Object.assign(msg, value);
       if (action === "cancel") msg.command_id = value;
@@ -2984,7 +3142,8 @@
         }
         if (f.kind === "join_request") return `<tr><td class="mono">${time}</td><td class="dir-up">↑ Join request</td><td></td><td></td><td class="mono">nonce ${esc(f.nonce)}</td><td>${gw(f.gateway)} ${esc(f.rssi)} dBm</td></tr>`;
         if (f.kind === "join_accept") return `<tr><td class="mono">${time}</td><td class="dir-down">↓ Join accept</td><td></td><td></td><td></td><td class="${f.result === "NONE" ? "" : "bad"}">${gw(f.gateway)} · ${f.result === "NONE" ? "sent" : esc(f.result)}</td></tr>`;
-        return `<tr><td class="mono">${time}</td><td>${f.kind === "counters_reset" ? "Counters reset" : esc(f.kind)}</td><td></td><td></td><td></td><td></td></tr>`;
+        const kinds = { counters_reset: "Counters reset", reprovisioned: "Re-provisioned (reset to open key)", reset_seen: "Open-key join heard" };
+        return `<tr><td class="mono">${time}</td><td>${esc(kinds[f.kind] || f.kind)}</td><td></td><td></td><td></td><td></td></tr>`;
       };
       box.innerHTML = `${state.error ? `<div class="msg err" role="status">${esc(state.error)}</div>` : ""}
         ${dl ? `<div class="kv"><span>Device address</span><span class="mono">${esc(dl.dev_addr)}</span><span>JoinEUI</span><span class="mono">${esc(dl.join_eui || "—")}</span>
@@ -3186,6 +3345,13 @@
     }
 
     _stateHtml(d, now) {
+      // A device re-joining on the open key, while RadioHA holds a private key for it, means it was reset or
+      // reflashed (or someone is spoofing its DevEUI). Flag it right in the State area, list and drawer alike.
+      const alert = d.reset_seen ? `<span class="reset-alert" role="img" aria-label="Device may have been reset" title="This device re-joined on the shared open key, so it looks reset or reflashed. Open it and click “Re-provision” only if YOU reset it — the open key is public, so otherwise ignore this.">!</span> ` : "";
+      return alert + this._stateBody(d, now);
+    }
+
+    _stateBody(d, now) {
       const s = d.state || {};
       const group = s.last_group_command;
       if (d.protocol === "esphome_radio" || d.esphome_sensors) {
@@ -3252,9 +3418,14 @@
     }
     _gatewayCompatibility(d, g, frequency) {
       if (d.protocol === "lorawan") {
-        // A LoRaWAN device is heard by LoRaWAN gateways; RadioHA's own nodes that report over ESP-NOW, by ESP-NOW radios.
-        const espnow = frequency > 2400 || d.link_margin?.data_rate === "ESPNOW";
-        if (espnow ? "espnow" in (g.radios || {}) : !!g.lorawan) return null;
+        // A sub-GHz LoRaWAN device is heard by LoRaWAN gateways (packet forwarders and single-channel "lite"
+        // listeners); RadioHA's own nodes that report over ESP-NOW (2.4 GHz), by ESP-NOW radios.
+        const espnow = (frequency > 2400 && frequency < 2500) || d.link_margin?.data_rate === "ESPNOW";
+        // A LoRaWAN receiver: a packet-forwarder gateway, a single-channel LoRaWAN listener, or any gateway with a
+        // non-ESP-NOW radio currently decoding LoRaWAN.
+        const rfLorawan = !!g.lorawan || g.config?.protocol === "lorawan_sc"
+          || Object.entries(g.radios || {}).some(([id, r]) => id !== "espnow" && r?.protocol === "lorawan");
+        if (espnow ? "espnow" in (g.radios || {}) : rfLorawan) return null;
         return { label: "Incompatible radio", reason: espnow ? "This gateway has no ESP-NOW radio. This device reports over ESP-NOW."
           : `This gateway is not a LoRaWAN gateway. This device uses LoRaWAN${frequency ? ` at ${radioMHz(frequency)}` : ""}.` };
       }
@@ -3597,6 +3768,7 @@
       const r = this.shadowRoot; if (!r.getElementById("tiles")) return;
       const $ = (id) => r.getElementById(id), now = this.now();
       const devs = [...this._devices.values()], gws = [...this._gateways.values()];
+      const adoptedDev = (d) => !!(d.ha_device_id || d.entity_id);
       const gwOn = gws.filter((g) => this._gwOnline(g, now));
       const recent = this._packets.filter((p) => now - p.t < 300).length;
       const motion = devs.filter((d) => d.kind === "motion");
@@ -3622,6 +3794,17 @@
       if (this._filter !== "all" && !systems.has(this._filter)) this._filter = "all";
       $("chips").innerHTML = [["all", "All", devs.length], ...[...systems.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, n]) => [name, name, n])]
         .map(([f, l, n]) => `<button class="chip ${this._filter === f ? "on" : ""}" data-f="${esc(f)}" aria-pressed="${this._filter === f}">${esc(l)} <span class="chip-n">${n}</span></button>`).join(" ");
+      const tgl = $("toggle-unadopted");
+      if (tgl) {
+        const hidden = devs.filter((d) => !adoptedDev(d)).length + (this._candidates?.length || 0);
+        const showing = !this._hideUnadopted;
+        tgl.classList.toggle("on", showing);
+        tgl.setAttribute("aria-pressed", String(showing));
+        tgl.title = showing
+          ? "Unadopted devices and radios are shown. Click to hide them."
+          : "Unadopted devices and radios are hidden. Click to show them so you can adopt new ones.";
+        tgl.textContent = showing ? "Show unadopted" : (hidden ? `Show unadopted (${hidden})` : "Show unadopted");
+      }
       const cols = [["name", "Device"], ["system", "System"], ["kind_label", "Type"], ["area", "Area"], ["state", "State"], ["last_seen", "Last activity"], ["best_rssi", "Signal"], ["packets", "RF packets"]];
       $("dh").innerHTML = `<tr><th></th>${cols.map(([k, l]) => `<th data-k="${k}" class="${k === "packets" ? "num" : ""} ${k === "area" || k === "kind_label" ? "hide-s" : ""}">${l}${this._sort.k === k ? (this._sort.d > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}<th></th></tr>`;
       const val = (d, k) => {
@@ -3630,7 +3813,7 @@
         if (k === "best_rssi") return d.best_rssi ?? -999;
         return d[k] ?? "";
       };
-      const list = devs.filter((d) => (this._filter === "all" || (d.system || "Other") === this._filter) && (!this._q || `${d.name} ${d.area || ""} ${d.caseta_room?.name || ""} ${d.key} ${d.system || ""} ${d.kind_label || ""}`.toLowerCase().includes(this._q)))
+      const list = devs.filter((d) => (!this._hideUnadopted || adoptedDev(d)) && (this._filter === "all" || (d.system || "Other") === this._filter) && (!this._q || `${d.name} ${d.area || ""} ${d.caseta_room?.name || ""} ${d.key} ${d.system || ""} ${d.kind_label || ""}`.toLowerCase().includes(this._q)))
         .sort((a, b) => { const x = val(a, this._sort.k), y = val(b, this._sort.k); return (typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y))) * this._sort.d; });
       $("db").innerHTML = list.length ? list.map((d) => {
         const off = this._offline(d, now), id = d.key.split(":").slice(1).join(":");
@@ -3640,11 +3823,30 @@
         const groupNames = Object.values(d.caseta_groups || d.caseta_shade_groups || {}).map((group) => group.name).join(" · ");
         return `<tr data-k="${esc(d.key)}" class="${this._sel === d.key ? "sel" : ""}"><td><span class="dot ${off ? "bad" : activity.at ? "ok" : ""}"></span></td>
           <td><div class="nm">${icon(d.kind)}<div><span>${esc(d.name)}</span><small${groupNames ? ` title="${esc(groupNames)}"` : ""}>${esc(id)}${groupNames ? " · " + esc(groupNames) : ""}</small></div></div></td>
-          <td>${this._sysHtml(d)}</td><td class="hide-s">${esc(d.protocol === "lorawan" && d.esphome_sensors ? "ESPHome node" : d.kind_label)}</td><td class="hide-s">${this._deviceAreaHtml(d)}</td><td class="statecell">${this._stateHtml(d, now)}${voltage ? ` <span class="st" title="Battery voltage">${voltage}</span>` : ""}</td>
+          <td>${this._sysHtml(d)}</td><td class="hide-s">${esc(d.protocol === "lorawan" && d.esphome_sensors ? "ESPHome node" : d.kind_label)}${d.model ? ` · ${esc(d.model)}` : ""}</td><td class="hide-s">${this._deviceAreaHtml(d)}</td><td class="statecell">${this._stateHtml(d, now)}${voltage ? ` <span class="st" title="Battery voltage">${voltage}</span>` : ""}</td>
           <td>${this._lastActivityHtml(activity, now)}</td>
           <td>${this._linkStatus(d, battery)}</td>
           <td class="num">${this._rfPacketsHtml(d, now)}</td><td>${this._goHtml(d)}</td></tr>`;
-      }).join("") : `<tr><td colspan="10" class="empty">${devs.length ? "Nothing matches." : "No devices heard yet. Packets appear here as soon as a gateway reports them."}</td></tr>`;
+      }).join("") : `<tr><td colspan="10" class="empty">${devs.length ? (this._hideUnadopted && devs.some((d) => !adoptedDev(d)) ? "Unadopted devices are hidden. Use “Show unadopted” to see and adopt them." : "Nothing matches.") : "No devices heard yet. Packets appear here as soon as a gateway reports them."}</td></tr>`;
+
+      // Unadopted radios: heard in the clear (DevAddr visible) but with no keys, so not decrypted. Paste a config to adopt.
+      const cand = this._candidates || [], candBox = $("lw-candidates");
+      if (candBox) candBox.innerHTML = (!this._hideUnadopted && cand.length) ? `
+        <div class="panel scroll lw-cand">
+          <div class="lw-cand-head"><h3>Unadopted radios heard in the clear</h3>
+            <span class="note">Not decrypted — no keys, so the maker is unknown. Click Adopt on a row to add it by its session keys.</span></div>
+          <table><thead><tr><th>Address</th><th>Likely</th><th class="hide-s">Heard by</th><th>Signal</th><th class="num">Frames</th><th>Last activity</th><th>Adopt</th></tr></thead>
+          <tbody>${cand.map((c) => `<tr>
+            <td><span class="mono">${esc(c.dev_addr)}</span> <span class="badge">NO KEY</span></td>
+            <td>${c.vendor === "yolink"
+              ? `<span class="tag likely-yolink" title="DevEUI OUI ${YOLINK_OUI} is registered to YoSmart (YoLink). Unverified.">YoLink Compatible (unverified)</span>`
+              : `<span class="tag unverified">Unknown LoRaWAN</span>`}</td>
+            <td class="hide-s">${c.gateways || 0} gateway${(c.gateways || 0) === 1 ? "" : "s"}</td>
+            <td>${c.rssi != null ? esc(c.rssi) + " dBm" : "—"}</td>
+            <td class="num">${esc(c.frames != null ? c.frames : (c.fcnt != null ? c.fcnt : "—"))}</td>
+            <td>${ago(c.last_seen, now)}</td>
+            <td class="lw-cand-act"><button class="chip" data-adopt-cand data-addr="${esc(c.dev_addr)}">Adopt…</button> <a class="chip" href="https://sweitzja.github.io/radioha/yolink/?ha=1" target="_blank" rel="noopener noreferrer">Get keys ↗</a></td></tr>`).join("")}</tbody></table>
+        </div>` : "";
 
       // gateways
       const gwBox = $("gateways"), editing = r.activeElement && gwBox.contains(r.activeElement);
@@ -3789,7 +3991,7 @@
         const batteryPowered = d.power_type && d.power_type !== "external";
         const radioPosition = d.caseta_cover_position && this._shadeRadioPositionHtml(d.state || {}, now);
         const room = d.caseta_room;
-        dr.querySelector("#dyn").innerHTML = `<h3>Status</h3><div class="kv"><span>State</span><span>${this._stateHtml(d, now) || "—"}</span>${radioPosition ? `<span>Radio position</span><span>${radioPosition}</span>` : ""}<span>Last activity</span><span>${this._lastActivityHtml(this._lastActivity(d), now)}</span>
+        dr.querySelector("#dyn").innerHTML = `${d.reset_seen ? `<div class="reset-banner" role="alert"><strong>⚠ This device re-joined on the open key.</strong><div>If you just reset or reflashed it, re-provision it so it can agree a new key — its history and entities are kept. <strong>If you did NOT reset it, do not re-provision:</strong> the open key is public, so this could be anyone who knows its DevEUI.</div><div class="gwn">Heard ${ago(d.reset_seen.at, now)} via ${esc(this._gwName(d.reset_seen.gateway))}.</div><button type="button" class="btn danger" data-lw-action="reprovision">Re-provision (I reset this device)</button></div>` : ""}<h3>Status</h3><div class="kv"><span>State</span><span>${this._stateHtml(d, now) || "—"}</span>${radioPosition ? `<span>Radio position</span><span>${radioPosition}</span>` : ""}<span>Last activity</span><span>${this._lastActivityHtml(this._lastActivity(d), now)}</span>
           ${battery || batteryPowered ? `<span>Best signal</span>${this._linkStatus(d, battery)}` : ""}
           ${room ? `<span>Caséta room</span><span>${esc(room.name)} · <span class="mono">/area/${esc(room.id)}</span></span>` : ""}
           <span>${d.caseta_groups ? "Individual RF packets / events" : "Packets / events"}</span><span>${d.packets} / ${d.events}</span>${d.state && d.state.last_checkin ? `<span>Last check-in</span><span>${ago(d.state.last_checkin, now)}</span>` : ""}${voltage ? `<span>Battery voltage</span><span>${voltage}</span>` : ""}${d.protocol !== "lorawan" && d.state && d.state.lux != null ? `<span>Light</span><span>${d.state.lux.toFixed(1)} lx</span>` : ""}</div>${this._deviceActionsHtml(d, now)}${this._casetaGroupsHtml(d, now)}`;

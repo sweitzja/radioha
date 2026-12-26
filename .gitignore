@@ -20,3 +20,7 @@ RadioHA_Project_Handoff.md
 TODO.md
 docs/SESSION_HANDOFF_*.md
 docs/ACK_HANDOFF.md
+
+# YoLink reverse-engineering notes — contains private device identifiers, never publish
+docs/YOLINK.md
+Yolink/

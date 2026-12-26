@@ -11,6 +11,7 @@ from homeassistant.helpers.entity import Entity
 
 from .const import DOMAIN, KIND_MAKERFABS_SOIL, KIND_MOTION, KIND_PICO, KIND_SHADE, SIGNAL_DEVICE_UPDATE
 from .hub import RadioHAHub
+from .lorawan_join import YOLINK_OUI
 
 MODELS = {KIND_MOTION: "Occupancy sensor (Clear Connect Type A)", KIND_PICO: "Pico remote (Clear Connect Type A)",
           KIND_SHADE: "Shade (Clear Connect Type A)",
@@ -41,10 +42,26 @@ class RadioHAEntity(Entity):
             self.device_entry = linked
         else:
             dev["linked"] = False
-            self._attr_device_info = DeviceInfo(
-                identifiers={(DOMAIN, key)}, name=hub.display_name(dev),
-                manufacturer=MANUFACTURERS.get(dev.get("protocol", "lutron_caseta")),
-                model=MODELS.get(dev["kind"], "Radio device"))
+            identifiers = {(DOMAIN, key)}
+            merged = False
+            # A YoLink device's DevEUI lower-cased is its YoLink cloud deviceId, which Home Assistant's official
+            # "yolink" integration uses as its device-registry identifier: ("yolink", deviceId). Co-adding that
+            # identifier for a YoLink-OUI LoRaWAN device merges RadioHA's entities onto the existing HA YoLink
+            # device card, so they inherit the user's name and area. When merging we pass identifiers ONLY:
+            # sending name/manufacturer/model would overwrite the YoLink integration's own values (and reshape
+            # its entity names) on the shared device. Other devices keep RadioHA's full device_info unchanged.
+            if dev.get("protocol") == "lorawan":
+                dev_eui = key.partition(":")[2]
+                if dev_eui.upper().startswith(YOLINK_OUI):
+                    identifiers.add(("yolink", dev_eui.lower()))
+                    merged = True
+            if merged:
+                self._attr_device_info = DeviceInfo(identifiers=identifiers)
+            else:
+                self._attr_device_info = DeviceInfo(
+                    identifiers=identifiers, name=hub.display_name(dev),
+                    manufacturer=MANUFACTURERS.get(dev.get("protocol", "lutron_caseta")),
+                    model=MODELS.get(dev["kind"], "Radio device"))
 
     @property
     def dev(self) -> dict:

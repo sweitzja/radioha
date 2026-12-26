@@ -19,7 +19,7 @@ from .hub import RadioHAHub, WIRELESSTAG_ROLES, WatchInUse
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.EVENT, Platform.DEVICE_TRACKER]
-PANEL_VERSION = "0.4.71"
+PANEL_VERSION = "0.4.77"
 _DATA_LORAWAN = "radioha_lorawan_config"
 _DATA_ESPHOME_RADIO = "radioha_esphome_radio_keys"
 _LORAWAN_SCHEMA = vol.Schema({
@@ -92,6 +92,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     websocket_api.async_register_command(hass, ws_lorawan_downlink)
     websocket_api.async_register_command(hass, ws_lorawan_update)
     websocket_api.async_register_command(hass, ws_register_lorawan_device)
+    websocket_api.async_register_command(hass, ws_register_lorawan_abp)
+    websocket_api.async_register_command(hass, ws_adopt_lorawan_by_key)
     websocket_api.async_register_command(hass, ws_gateway_setup)
     websocket_api.async_register_command(hass, ws_save_lorawan_gateway)
     websocket_api.async_register_command(hass, ws_remove_lorawan_gateway)
@@ -329,11 +331,12 @@ def ws_lorawan_traffic(hass: HomeAssistant, connection: websocket_api.ActiveConn
 
 
 @websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/device/downlink", vol.Required("key"): str,
-                                  vol.Required("action"): vol.In(("queue", "cancel", "class", "reset_counters")),
+                                  vol.Required("action"): vol.In(("queue", "cancel", "class", "reset_counters",
+                                                                  "reprovision", "reprovision_mode")),
                                   vol.Optional("fport"): vol.All(int, vol.Range(min=1, max=223)),
                                   vol.Optional("payload"): vol.All(str, vol.Length(max=600)),
                                   vol.Optional("confirm"): bool, vol.Optional("command_id"): str,
-                                  vol.Optional("class_c"): bool})
+                                  vol.Optional("class_c"): bool, vol.Optional("mode"): vol.In(("manual", "auto"))})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_lorawan_downlink(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
@@ -342,7 +345,8 @@ async def ws_lorawan_downlink(hass: HomeAssistant, connection: websocket_api.Act
     try:
         result = await hub.async_lorawan_downlink(
             msg["key"], msg["action"], fport=msg.get("fport", 0), payload=msg.get("payload", ""),
-            confirm=msg.get("confirm", False), command_id=msg.get("command_id", ""), class_c=msg.get("class_c", False))
+            confirm=msg.get("confirm", False), command_id=msg.get("command_id", ""), class_c=msg.get("class_c", False),
+            mode=msg.get("mode", ""))
     except (ValueError, OSError) as err:
         connection.send_error(msg["id"], "downlink_failed", str(err))
     else:
@@ -378,6 +382,47 @@ async def ws_register_lorawan_device(hass: HomeAssistant, connection: websocket_
     try:
         result = await hub.async_register_lorawan_device(msg["dev_eui"], msg["app_key"], msg.get("join_eui") or None,
                                                          msg.get("profile") or None)
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "register_failed", str(err))
+    else:
+        connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/device/register_abp",
+                                  vol.Required("dev_eui"): vol.All(str, vol.Length(max=40)),
+                                  vol.Required("dev_addr"): vol.All(str, vol.Length(max=20)),
+                                  vol.Required("nwk_key"): vol.All(str, vol.Length(max=80)),
+                                  vol.Required("app_key"): vol.All(str, vol.Length(max=80)),
+                                  vol.Optional("join_eui"): vol.Any(vol.All(str, vol.Length(max=40)), None),
+                                  vol.Optional("profile"): vol.Any(str, None)})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_register_lorawan_abp(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        result = await hub.async_register_lorawan_abp(msg["dev_eui"], msg["dev_addr"], msg["nwk_key"], msg["app_key"],
+                                                      msg.get("join_eui") or None, msg.get("profile") or None)
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "register_failed", str(err))
+    else:
+        connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/device/adopt_by_key",
+                                  vol.Required("app_key"): vol.All(str, vol.Length(max=80)),
+                                  vol.Required("dev_eui"): vol.All(str, vol.Length(max=40)),
+                                  vol.Optional("device_type"): vol.Any(vol.All(str, vol.Length(max=64)), None),
+                                  vol.Optional("join_eui"): vol.Any(vol.All(str, vol.Length(max=40)), None),
+                                  vol.Optional("app_eui"): vol.Any(vol.All(str, vol.Length(max=40)), None)})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_adopt_lorawan_by_key(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    try:
+        result = await hub.async_adopt_lorawan_by_key(msg["dev_eui"], msg["app_key"], msg.get("device_type") or None,
+                                                      msg.get("join_eui") or msg.get("app_eui") or None)
     except (ValueError, OSError) as err:
         connection.send_error(msg["id"], "register_failed", str(err))
     else:

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from inspect import getsource
 
-from . import battery, lorawan_sensecap, lorawan_sensecap_ai, lorawan_sensecap_s21, lorawan_sensecap_t2000, lorawan_sensecap_trackers
+from . import battery, lorawan_sensecap, lorawan_sensecap_ai, lorawan_sensecap_s21, lorawan_sensecap_t2000, lorawan_sensecap_trackers, lorawan_yolink
 
 
 @dataclass(frozen=True)
@@ -246,3 +246,13 @@ for _model, _name, _description, _, _ in lorawan_sensecap.S210X:
         lorawan_sensecap.MANUFACTURER, _name, _model,
         partial(lorawan_sensecap.decode_s210x, _model), description=_description, reports_partial=True,
     )
+
+# YoLink (YoSmart) — model number auto-selects the decoder at adoption. reports_partial keeps a
+# momentary reading (motion) until the next uplink; the binary_sensor self-clears after an hour.
+for _model, _name, _description in lorawan_yolink.CATALOG:
+    _decode = lorawan_yolink.DECODERS.get(_model)
+    if _decode is not None:
+        PROFILES[lorawan_yolink.profile_key(_model)] = DeviceProfile(
+            lorawan_yolink.MANUFACTURER, _name, _model, _decode,
+            description=_description, reports_partial=True,
+        )

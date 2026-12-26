@@ -48,6 +48,9 @@ NATIVE = [
      "fields": ["any ESPHome sensor"]},
     {"id": "lorawan", "name": "LoRaWAN", "category": "network", "keying": "LoRa", "coding": "US915, Class A",
      "frequencies_mhz": [902.3, 914.9], "radio": "SX1302", "fields": ["set by the device profile"]},
+    {"id": "lorawan_sc", "name": "Single-channel LoRaWAN (YoLink)", "category": "network", "keying": "LoRa",
+     "coding": "SF7, 125 kHz, one fixed channel", "frequencies_mhz": [910.3], "radio": "SX127x",
+     "fields": ["set by the device profile"]},
 ]
 STATE_ORDER = ["running", "ready", "capture", "no_decoder", "no_radio"]
 

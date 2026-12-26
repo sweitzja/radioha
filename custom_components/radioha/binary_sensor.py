@@ -32,8 +32,8 @@ def _wanted(dev: dict) -> list[str]:
         return ["occupancy"]
     if dev.get("protocol") == "wirelesstag":
         return [suffix for suffix in ("motion", "moisture") if DESCRIPTIONS[suffix][2] in dev["state"]]
-    if dev.get("protocol") == "lorawan" and ({"sos", "tamper"} & dev["state"].keys()):
-        return [suffix for suffix in ("sos", "tamper") if suffix in dev["state"]]
+    if dev.get("protocol") == "lorawan" and ({"sos", "tamper", "motion"} & dev["state"].keys()):
+        return [suffix for suffix in ("sos", "tamper", "motion") if suffix in dev["state"]]
     if dev.get("protocol") == "acurite":
         return ["battery_low"] if "battery_low" in dev["state"] else []
     if dev.get("esphome_sensors"):
