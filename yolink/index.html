@@ -4,6 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>YL09 (YoLink) LoRaWAN key retriever (Web Serial)</title>
+<meta name="description" content="Read YoLink LoRaWAN sensors locally in Home Assistant with no hub and no cloud: extract a device's factory keys over USB-serial, derive its LoRaWAN 1.1 session keys, and decrypt its on-air payloads. Part of RadioHA." />
 <style>
   :root {
     --bg: #ffffff; --fg: #1c2128; --muted: #656d76; --line: #d0d7de;
@@ -107,6 +108,10 @@
   your computer</b>: no server, no upload, no network of any kind.</p>
   <p class="sub" style="margin-top:-12px">Tested on some <b>YL09-based</b> YoLink devices (the YL09 SiP is an
   STM32L0&nbsp;+&nbsp;Semtech&nbsp;SX127x). Other YL09 models may use the same factory console; your results may vary.</p>
+  <p class="sub" style="margin-top:-12px"><b>How it works:</b>
+  <a href="https://github.com/sweitzja/radioha/blob/gh-pages/yolink/README.md">key extraction → session-key
+  derivation → payload decode</a> — part of <a href="https://github.com/sweitzja/radioha">RadioHA</a>, which
+  reads YoLink sensors in Home&nbsp;Assistant with no hub and no cloud.</p>
 
   <div id="incompat" class="warnbox" style="display:none">
     <b>This browser can't use Web Serial.</b> Open this page in <b>Chrome or Edge</b> (desktop), served over
