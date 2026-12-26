@@ -164,6 +164,12 @@ turns them into soil moisture, temperature, humidity and battery entities, with 
 Any gateway running the standard packet forwarder, pointed at Home Assistant. Devices join, are decoded by a
 profile and become entities. See [LoRaWAN inside Home Assistant](#lorawan-inside-home-assistant).
 
+**YoLink sensors, decoded in the house.** YoLink devices are LoRaWAN, but they join once at the factory and then
+speak only to YoLink's own hub and cloud, so an ordinary network server never sees them join and cannot read them.
+RadioHA reads them anyway: a [browser tool](https://sweitzja.github.io/radioha/yolink/) pulls a sensor's own keys
+over a USB-serial console, RadioHA adopts it as a LoRaWAN 1.1 device from those keys, and its reports become Home
+Assistant entities with no YoLink account in the path.
+
 ### 8. Your own battery or solar sensors with ESPHome (SX1276 or SX1262 LoRa, or ESP-NOW)
 
 Write an ordinary ESPHome YAML with sensors in it, leave Wi-Fi out, and the node reports over LoRaWAN or ESP-NOW.
