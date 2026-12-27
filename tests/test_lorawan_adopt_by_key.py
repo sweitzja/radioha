@@ -177,6 +177,27 @@ class UnadoptedCandidatesTests(_ManagerCase):
         self.assertEqual(row["rssi"], -40)            # the newest frame's strongest copy
         self.assertEqual(row["gateways"], 2)          # distinct gateways across both frames: lilygo-sc, gw-x
 
+    async def test_candidate_row_carries_undecrypted_detail_for_the_drawer(self):
+        frame = abp_uplink(FAKE_KEY, ADDR, 5, port=2)
+        pkt = heard_packet(frame, at=3000.0, gateways=("gw-a", "gw-b"), rssi=-61)
+        rows = self.manager.unadopted_candidates([pkt])
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["dev_addr"], "26011F42")
+        self.assertEqual(row["first_seen"], 3000.0)
+        self.assertEqual(row["snr"], 8.0)
+        # the most recent frame's per-gateway signal, kept in order, for "Signal by gateway"
+        self.assertEqual([h["gateway"] for h in row["heard"]], ["gw-a", "gw-b"])
+        self.assertTrue(all(h["rssi"] == -61 and h["snr"] == 8.0 for h in row["heard"]))
+        # the envelope the drawer shows — decrypted nothing, only what is readable in the clear
+        lf = row["last_frame"]
+        self.assertEqual(lf["type"], "Unconfirmed uplink")
+        self.assertFalse(lf["confirmed"])
+        self.assertEqual(lf["fport"], 2)
+        self.assertEqual(lf["data"], frame.hex())     # the raw PHYPayload hex
+        self.assertTrue(lf["frm_payload"])            # still-encrypted app payload, present
+        self.assertEqual(len(lf["mic"]), 8)           # 4-byte MIC as hex
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -722,6 +722,31 @@ class RadioHAHub:
         return {"frames": self.lorawan_joins.frames(dev_eui), "downlinks": self.lorawan_joins.downlink_view(dev_eui),
                 "gateways": gateways}
 
+    def lorawan_candidate_frames(self, dev_addr: str, limit: int = 200) -> dict:
+        """Recent raw uplinks heard for a DevAddr that matches no adopted session, newest first.
+
+        A candidate ("unmatched") device is heard in the clear but RadioHA holds no keys, so these frames are
+        never decrypted: only the envelope (counter, port, size, data rate) and the still-encrypted payload are
+        returned, with each frame's per-gateway signal. Shaped like the uplinks of lorawan_frames so the panel's
+        frame log can render them, but with no 'downlinks' section — there is no session to send to.
+        """
+        addr = (dev_addr or "").upper()
+        gateways = {gw["key"]: self._gateway_name(gw) for gw in self.tracker.gateways.values()}
+        frames: list[dict] = []
+        for packet in self.lorawan_traffic.packets:
+            if packet.get("dir") != "up":
+                continue
+            frame = packet.get("frame") or {}
+            if (frame.get("dev_addr") or "").upper() != addr or "fcnt" not in frame:
+                continue
+            frames.append({"at": packet["at"], "kind": "uplink",
+                           "confirmed": "Confirmed" in (frame.get("type") or ""),
+                           "counter": frame.get("fcnt"), "fport": frame.get("fport"),
+                           "payload": frame.get("frm_payload"), "gateways": packet.get("gateways") or [],
+                           "data_rate": packet.get("data_rate"), "frequency_hz": packet.get("frequency_hz")})
+        frames.reverse()
+        return {"frames": frames[:limit], "downlinks": None, "gateways": gateways}
+
     def lorawan_traffic_view(self, span_s: int, limit: int) -> dict:
         """All LoRaWAN traffic: totals over time, load per channel and device, and the newest packets."""
         view = self.lorawan_traffic.view(span_s, limit)

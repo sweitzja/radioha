@@ -856,6 +856,11 @@ class JoinManager:
         A heard data uplink carries only a DevAddr, never the DevEUI whose OUI names the maker, so 'vendor' is
         always None here and the panel shows these as "Unknown LoRaWAN". A device earns the YoLink tag only once
         it is adopted and its DevEUI OUI is known (async_register_abp sets vendor="yolink").
+
+        Each row also carries the limited, undecrypted detail the panel's details drawer shows for an unknown
+        device: the newest frame's envelope ('last_frame': type/port/counter/flags/MIC and the still-encrypted
+        'frm_payload' plus the raw 'data' hex), its data rate, size and airtime, and 'heard', the per-gateway
+        RSSI/SNR of that frame. 'gateways' stays the count of distinct gateways across all of its frames.
         """
         known = {session["address"] for device in self._data.get("devices", {}).values()
                  for stage in ("active", "offered") if (session := device.get(stage)) is not None}
@@ -878,14 +883,27 @@ class JoinManager:
             group = groups.get(dev_addr)
             if group is None:
                 group = groups[dev_addr] = {"dev_addr": dev_addr, "fcnt": frame["fcnt"], "frames": 0,
-                                            "rssi": None, "gateways": set(), "last_seen": 0, "frequency_hz": None,
+                                            "rssi": None, "snr": None, "gateways": set(), "last_seen": 0,
+                                            "first_seen": at, "frequency_hz": None, "data_rate": None,
+                                            "size": None, "airtime_ms": None, "heard": [], "last_frame": None,
                                             "vendor": None}
             group["frames"] += 1
             group["gateways"].update(seen)
+            group["first_seen"] = min(group["first_seen"] or at, at)
             if at >= group["last_seen"]:
                 copies = packet.get("gateways") or []
                 group.update(fcnt=frame["fcnt"], last_seen=at, frequency_hz=packet.get("frequency_hz"),
-                             rssi=copies[0].get("rssi") if copies else None)
+                             rssi=copies[0].get("rssi") if copies else None,
+                             snr=copies[0].get("snr") if copies else None,
+                             data_rate=packet.get("data_rate"), size=packet.get("size"),
+                             airtime_ms=packet.get("airtime_ms"),
+                             heard=[{"gateway": copy.get("gateway"), "rssi": copy.get("rssi"),
+                                     "snr": copy.get("snr")} for copy in copies],
+                             last_frame={"type": frame.get("type"), "mhdr": frame.get("mhdr"),
+                                         "confirmed": "Confirmed" in (frame.get("type") or ""),
+                                         "fport": frame.get("fport"), "adr": frame.get("adr"),
+                                         "ack": frame.get("ack"), "mic": frame.get("mic"),
+                                         "frm_payload": frame.get("frm_payload"), "data": packet.get("data")})
         rows = sorted(groups.values(), key=lambda row: row["last_seen"], reverse=True)[:50]
         for row in rows:
             row["gateways"] = len(row["gateways"])

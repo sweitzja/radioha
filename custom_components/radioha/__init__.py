@@ -88,6 +88,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     websocket_api.async_register_command(hass, ws_queue_lorawan_configuration)
     websocket_api.async_register_command(hass, ws_set_soil_calibration)
     websocket_api.async_register_command(hass, ws_lorawan_frames)
+    websocket_api.async_register_command(hass, ws_lorawan_candidate_frames)
     websocket_api.async_register_command(hass, ws_lorawan_traffic)
     websocket_api.async_register_command(hass, ws_lorawan_downlink)
     websocket_api.async_register_command(hass, ws_lorawan_update)
@@ -317,6 +318,16 @@ def ws_lorawan_frames(hass: HomeAssistant, connection: websocket_api.ActiveConne
         connection.send_result(msg["id"], hub.lorawan_frames(msg["key"]))
     except ValueError as err:
         connection.send_error(msg["id"], "frames_failed", str(err))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/candidate/frames",
+                                  vol.Required("dev_addr"): str})
+@websocket_api.require_admin
+@callback
+def ws_lorawan_candidate_frames(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    if (hub := _hub(hass, connection, msg)) is None:
+        return
+    connection.send_result(msg["id"], hub.lorawan_candidate_frames(msg["dev_addr"]))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "radioha/lorawan/traffic",

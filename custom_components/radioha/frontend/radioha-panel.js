@@ -182,6 +182,7 @@
   .tag.likely-yolink{color:#f5a623} .tag.unverified{color:var(--mut)}
   .badge{display:inline-block;font-size:9.5px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:middle;background:rgba(255,82,82,.16);color:var(--bad)}
   .lw-cand{margin-top:12px} .lw-cand th{cursor:default} .lw-cand-act{white-space:nowrap} .lw-cand-act .chip{margin:2px 4px 2px 0;vertical-align:middle} .lw-cand-act a.chip{display:inline-block;text-decoration:none}
+  .lw-cand-row{cursor:pointer} .lw-cand-row:hover{background:rgba(140,140,140,.10)} .lw-cand-row.sel{background:rgba(140,140,140,.16)} .lw-cand-row:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
   .lw-cand-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;padding:12px 14px 2px}
   .lw-cand-head h3{margin:0;font-size:14px;font-weight:600} .lw-cand-head .note{margin:0}
   .disclaimer{font-size:11px;font-style:italic}
@@ -461,6 +462,8 @@
       this._pair = null; this._deviceGateway = new Map(); this._deviceCheck = new Map(); this._unpair = null;
       this._joins = [];
       this._candidates = [];
+      this._selCand = null; this._candDrawerKey = null;
+      this._candFrames = null; this._candFramesOpen = false; this._candFramesSeen = null;
       this._hideUnadopted = this._hideUnadoptedPref();
       this._powerOptions = {};
       this._profileCatalog = null;
@@ -650,14 +653,21 @@
         if (button) this._packetAction(button);
       });
       const db = $("db");
-      db.addEventListener("click", (e) => { const go = e.target.closest(".go"); if (go) { this._go(go); return; } const tr = e.target.closest("tr"); if (tr && tr.dataset.k) { this._sel = this._sel === tr.dataset.k ? null : tr.dataset.k; this._drawerKey = null; this._render(); } });
+      db.addEventListener("click", (e) => { const go = e.target.closest(".go"); if (go) { this._go(go); return; } const tr = e.target.closest("tr"); if (tr && tr.dataset.k) { this._sel = this._sel === tr.dataset.k ? null : tr.dataset.k; this._selCand = null; this._drawerKey = null; this._render(); } });
       db.addEventListener("mousemove", (e) => { const sig = e.target.closest(".sig"), tr = sig && sig.closest("tr"); if (tr && tr.dataset.k) this._showTip(tr.dataset.k, e); else this._hideTip(); });
       db.addEventListener("mouseleave", () => this._hideTip());
       $("lw-candidates").addEventListener("click", (e) => {
         const b = e.target.closest("button[data-adopt-cand]");
-        if (b) { this._pair = { step: "instructions", tech: "lorawan_sc", gateway: null, addr: b.dataset.addr || null }; this._renderPair(); }
+        if (b) { this._pair = { step: "instructions", tech: "lorawan_sc", gateway: null, addr: b.dataset.addr || null }; this._renderPair(); return; }
+        if (e.target.closest("a")) return;                       // the "Get keys" link
+        const row = e.target.closest("[data-cand-addr]");        // the Details button or a bare row click
+        if (row) this._openCandidate(row.dataset.candAddr);
       });
       $("drawer").addEventListener("click", (e) => {
+        const adopt = e.target.closest("button[data-adopt-cand]");
+        if (adopt) { this._pair = { step: "instructions", tech: "lorawan_sc", gateway: null, addr: adopt.dataset.addr || null }; this._renderPair(); return; }
+        const ca = e.target.closest("button[data-cand-action]");
+        if (ca) { if (ca.dataset.candAction === "refresh") this._loadCandFrames(this._selCand); return; }
         const save = e.target.closest("[data-device-field-save]");
         if (save) {
           e.preventDefault();
@@ -666,12 +676,13 @@
         }
         const action = e.target.closest("button[data-device-action]");
         if (action) { this._handleDeviceAction(action.dataset.deviceAction); return; }
-        if (e.target.closest(".x")) { this._sel = null; this._render(); }
+        if (e.target.closest(".x")) { this._sel = null; this._selCand = null; this._render(); }
         if (e.target.closest(".edit-name")) this._editDeviceName(true);
         if (e.target.closest(".cancel-name")) this._editDeviceName(false);
         const go = e.target.closest(".go"); if (go) this._go(go);
       });
       $("drawer").addEventListener("toggle", (e) => {
+        if (e.target.matches?.("[data-cand-frames]")) { this._candFramesOpen = e.target.open; if (e.target.open) this._loadCandFrames(this._selCand); return; }
         if (e.target.matches?.("[data-lw-history]")) { this._lwHistoryOpen = e.target.open ? this._sel : null; return; }
         if (e.target.matches?.("[data-lw-tx-history]")) { this._lwTxOpen = e.target.open ? this._sel : null; return; }
         if (e.target.matches?.("[data-lw-fold]")) { (this._lwFolds ||= {})[e.target.dataset.lwFold] = e.target.open ? this._sel : null; return; }
@@ -1689,7 +1700,7 @@
           [...this.shadowRoot.querySelectorAll(".gw")].find((g) => g.dataset.g === p.gateway)?.scrollIntoView({ block: "start" });
           return;
         case "device":
-          this._pair = null; this.shadowRoot.getElementById("pair").close(); this._sel = value; this._tab = "devices"; this._drawerKey = null; this._render(); return;
+          this._pair = null; this.shadowRoot.getElementById("pair").close(); this._sel = value; this._selCand = null; this._tab = "devices"; this._drawerKey = null; this._render(); return;
       }
       this._renderPair();
     }
@@ -3128,6 +3139,23 @@
         ...dl.queue.map((c) => command(c, true))].join("") : "";
       const doneRows = dl ? [dl.current && !pendingRows.includes(`data-value="${dl.current.id}"`) && (dl.current.status !== "queued") && !(dl.current.status === "sent" && dl.current.confirm) ? command(dl.current, false) : "",
         ...dl.log.map((c) => command(c, false))].join("") : "";
+      box.innerHTML = `${state.error ? `<div class="msg err" role="status">${esc(state.error)}</div>` : ""}
+        ${dl ? `<div class="kv"><span>Device address</span><span class="mono">${esc(dl.dev_addr)}</span><span>JoinEUI</span><span class="mono">${esc(dl.join_eui || "—")}</span>
+          <span>Joins</span><span>${esc(dl.joins)}</span><span>Counters</span><span>Up ${esc(dl.uplink_counter)} · down ${esc(dl.downlink_counter)}</span></div>
+        <h4>Send a command</h4>
+        <form data-lw-downlink autocomplete="off"><div class="row"><label for="lw-dl-port">Port</label><input id="lw-dl-port" name="fport" type="number" min="1" max="223" value="${esc(draft.fport ?? "")}" required>
+          <label for="lw-dl-payload">Bytes (hex)</label><input id="lw-dl-payload" name="payload" type="text" class="mono" maxlength="400" spellcheck="false" placeholder="01 0A FF" value="${esc(draft.payload ?? "")}">
+          <label><input name="confirm" type="checkbox"${draft.confirm ? " checked" : ""}> Ask the device to acknowledge</label><button type="submit" class="btn">Queue</button></div>
+          <div class="note">Up to ${esc(dl.max_bytes)} bytes. ${dl.class_c ? "Sent at once." : "Sent after the device's next report, one command per report."}</div></form>
+        <label class="row" style="margin-top:8px"><input type="checkbox" data-lw-class-c${dl.class_c ? " checked" : ""}> Always listening (Class C). Only for mains-powered devices set up for it.</label>
+        ${pendingRows ? `<h4>Waiting</h4><table><tr><th>Port</th><th>Bytes</th><th>Type</th><th>Status</th><th></th></tr>${pendingRows}</table>` : ""}
+        ${doneRows ? `<h4>Finished</h4><div class="scroll"><table><tr><th>Port</th><th>Bytes</th><th>Type</th><th>Status</th><th></th></tr>${doneRows}</table></div>` : ""}` : ""}
+        <h4>Frames</h4><div class="row"><button class="chip" data-lw-action="refresh">Refresh</button>${dl ? `<button class="chip" data-lw-action="reset_counters" title="For a device that was reset or reflashed and kept its keys">Reset counters</button>` : ""}<span class="note" style="margin:0">Kept since Home Assistant last started.</span></div>
+        ${this._lwFramesTable(frames, gateways)}`;
+    }
+    _lwFramesTable(frames, gateways) {
+      const gw = (key) => esc(gateways[key] || key || "—");
+      const hex = (text) => text ? esc(text.match(/../g).join(" ").toUpperCase()) : "";
       const frame = (f) => {
         const time = clock(f.at).slice(0, 8);
         if (f.kind === "uplink") {
@@ -3145,19 +3173,96 @@
         const kinds = { counters_reset: "Counters reset", reprovisioned: "Re-provisioned (reset to open key)", reset_seen: "Open-key join heard" };
         return `<tr><td class="mono">${time}</td><td>${esc(kinds[f.kind] || f.kind)}</td><td></td><td></td><td></td><td></td></tr>`;
       };
+      return frames.length ? `<div class="scroll"><table><tr><th>Time</th><th>Frame</th><th>Count</th><th>Port</th><th>Data</th><th>Gateway</th></tr>${frames.map(frame).join("")}</table></div>` : `<div class="note">No frames yet.</div>`;
+    }
+    _openCandidate(addr) {
+      if (!addr) return;
+      this._sel = null; this._drawerKey = null;
+      this._selCand = addr; this._candDrawerKey = null;
+      this._candFrames = null; this._candFramesOpen = false; this._candFramesSeen = null;
+      this._render();
+    }
+    _renderCandidateDrawer(cand, now) {
+      const dr = this.shadowRoot.getElementById("drawer");
+      if (this._candDrawerKey !== cand.dev_addr) {          // build the skeleton once per selection
+        this._candDrawerKey = cand.dev_addr;
+        this._drawerKey = null;                             // force the device drawer to rebuild next time
+        const admin = this._hass?.user?.is_admin !== false;
+        const tag = cand.vendor === "yolink"
+          ? `<span class="tag likely-yolink" title="DevEUI OUI ${YOLINK_OUI} is registered to YoSmart (YoLink). Unverified.">YoLink Compatible (unverified)</span>`
+          : `<span class="tag unverified">Unknown LoRaWAN</span>`;
+        dr.innerHTML = `<button type="button" class="x" title="Close" aria-label="Close details">×</button>
+          <div class="drawer-title"><h2 class="mono">${esc(cand.dev_addr)}</h2></div>
+          <div style="margin-top:6px">${tag} <span class="badge">NO KEY</span></div>
+          <p class="note" style="margin-top:10px">Heard in the clear but not decrypted — RadioHA holds no keys for this address. A data uplink carries only the address, never the DevEUI, so the maker can't be confirmed from the air. Only the frame envelope and signal are shown; the payload stays encrypted.</p>
+          <div class="lw-cand-act" style="margin:10px 0 2px"><button class="chip" data-adopt-cand data-addr="${esc(cand.dev_addr)}">Adopt…</button> <a class="chip" href="https://sweitzja.github.io/radioha/yolink/?ha=1" target="_blank" rel="noopener noreferrer">Get keys ↗</a></div>
+          <h3>Address</h3><div id="cand-addr-kv"></div>
+          <h3>Signal by gateway</h3><div id="cand-signal"></div>
+          <h3>Last frame</h3><div id="cand-frame"></div>
+          ${admin ? `<details class="lwf" data-cand-frames${this._candFramesOpen ? " open" : ""}><summary>Frames heard</summary><div data-cand-frames-body><div class="note">Loading…</div></div></details>` : ""}`;
+        if (this._candFramesOpen) this._loadCandFrames(cand.dev_addr);
+      }
+      const addrKv = this.shadowRoot.getElementById("cand-addr-kv");
+      if (addrKv) addrKv.innerHTML = this._candAddrHtml(cand, now);
+      const sig = this.shadowRoot.getElementById("cand-signal");
+      if (sig) sig.innerHTML = this._candSignalHtml(cand);
+      const fr = this.shadowRoot.getElementById("cand-frame");
+      if (fr) fr.innerHTML = this._candFrameHtml(cand);
+      if (this._candFramesOpen && cand.last_seen !== this._candFramesSeen) this._loadCandFrames(cand.dev_addr);
+    }
+    _candAddrHtml(cand, now) {
+      const addr = parseInt(cand.dev_addr, 16);
+      const typeZero = Number.isFinite(addr) && (addr >>> 31) === 0;
+      const nwkid = typeZero ? (addr >>> 25) : null;
+      const block = nwkid === 0 || nwkid === 1 ? "private / experimental network" : nwkid != null ? `network ID ${nwkid}` : null;
+      return `<div class="kv"><span>Device address</span><span class="mono">${esc(cand.dev_addr)}</span>
+        ${block ? `<span>Address block</span><span>${esc(block)}</span>` : ""}
+        <span>Frames heard</span><span>${esc(cand.frames ?? "—")}</span>
+        <span>First seen</span><span>${cand.first_seen ? ago(cand.first_seen, now) : "—"}</span>
+        <span>Last seen</span><span>${cand.last_seen ? ago(cand.last_seen, now) : "—"}</span></div>`;
+    }
+    _candSignalHtml(cand) {
+      const heard = cand.heard || [];
+      if (!heard.length) return `<div class="note">No gateway signal recorded yet.</div>`;
+      return `<div class="scroll"><table><tr><th>Gateway</th><th>RSSI</th><th>SNR</th></tr>${heard.map((h) =>
+        `<tr><td>${esc(this._gwName(h.gateway))}</td><td>${h.rssi != null ? esc(h.rssi) + " dBm" : "—"}</td><td>${h.snr != null ? esc(h.snr) + " dB" : "—"}</td></tr>`).join("")}</table></div>
+        <div class="note">From the most recent frame${cand.gateways ? ` · heard by ${esc(cand.gateways)} gateway${cand.gateways === 1 ? "" : "s"} in all` : ""}.</div>`;
+    }
+    _candFrameHtml(cand) {
+      const f = cand.last_frame;
+      if (!f) return `<div class="note">No frame detail yet.</div>`;
+      const hex = (t) => t ? esc(t.match(/../g).join(" ").toUpperCase()) : "—";
+      const flags = [f.confirmed ? "Confirmed" : "Unconfirmed", f.adr ? "ADR" : null, f.ack ? "ACK" : null].filter(Boolean).join(" · ");
+      return `<div class="kv"><span>Type</span><span>${esc(f.type || "—")}</span>
+        <span>Counter (FCnt)</span><span>${cand.fcnt ?? "—"}</span>
+        <span>Port</span><span>${f.fport ?? "—"}</span>
+        <span>Flags</span><span>${esc(flags || "—")}</span>
+        <span>Frequency</span><span>${cand.frequency_hz ? (cand.frequency_hz / 1e6).toFixed(1) + " MHz" : "—"}</span>
+        <span>Data rate</span><span>${esc(cand.data_rate || "—")}</span>
+        <span>Size</span><span>${cand.size != null ? esc(cand.size) + " B" : "—"}${cand.airtime_ms != null ? ` · ${esc(cand.airtime_ms)} ms airtime` : ""}</span>
+        <span>MIC</span><span class="mono">${hex(f.mic)}</span>
+        <span>Payload (encrypted)</span><span class="mono">${hex(f.frm_payload)}</span>
+        <span>Raw frame</span><span class="mono">${hex(f.data)}</span></div>`;
+    }
+    async _loadCandFrames(addr) {
+      if (!addr) return;
+      const prev = this._candFrames;
+      const state = this._candFrames = { addr, loading: true, data: prev?.addr === addr ? prev.data : null, error: null };
+      this._candFramesSeen = (this._candidates || []).find((c) => c.dev_addr === addr)?.last_seen ?? null;
+      this._paintCandFrames();
+      try {
+        const data = await this._hass.callWS({ type: "radioha/lorawan/candidate/frames", dev_addr: addr });
+        if (this._candFrames === state) { state.data = data; state.error = null; }
+      } catch (err) { if (this._candFrames === state) state.error = err.message || "Could not load the frames."; }
+      if (this._candFrames === state) { state.loading = false; this._paintCandFrames(); }
+    }
+    _paintCandFrames() {
+      const box = this.shadowRoot.querySelector("[data-cand-frames-body]"), state = this._candFrames;
+      if (!box) return;
+      if (!state || !state.data) { box.innerHTML = `<div class="note">${esc(state && state.error || "Loading…")}</div>`; return; }
       box.innerHTML = `${state.error ? `<div class="msg err" role="status">${esc(state.error)}</div>` : ""}
-        ${dl ? `<div class="kv"><span>Device address</span><span class="mono">${esc(dl.dev_addr)}</span><span>JoinEUI</span><span class="mono">${esc(dl.join_eui || "—")}</span>
-          <span>Joins</span><span>${esc(dl.joins)}</span><span>Counters</span><span>Up ${esc(dl.uplink_counter)} · down ${esc(dl.downlink_counter)}</span></div>
-        <h4>Send a command</h4>
-        <form data-lw-downlink autocomplete="off"><div class="row"><label for="lw-dl-port">Port</label><input id="lw-dl-port" name="fport" type="number" min="1" max="223" value="${esc(draft.fport ?? "")}" required>
-          <label for="lw-dl-payload">Bytes (hex)</label><input id="lw-dl-payload" name="payload" type="text" class="mono" maxlength="400" spellcheck="false" placeholder="01 0A FF" value="${esc(draft.payload ?? "")}">
-          <label><input name="confirm" type="checkbox"${draft.confirm ? " checked" : ""}> Ask the device to acknowledge</label><button type="submit" class="btn">Queue</button></div>
-          <div class="note">Up to ${esc(dl.max_bytes)} bytes. ${dl.class_c ? "Sent at once." : "Sent after the device's next report, one command per report."}</div></form>
-        <label class="row" style="margin-top:8px"><input type="checkbox" data-lw-class-c${dl.class_c ? " checked" : ""}> Always listening (Class C). Only for mains-powered devices set up for it.</label>
-        ${pendingRows ? `<h4>Waiting</h4><table><tr><th>Port</th><th>Bytes</th><th>Type</th><th>Status</th><th></th></tr>${pendingRows}</table>` : ""}
-        ${doneRows ? `<h4>Finished</h4><div class="scroll"><table><tr><th>Port</th><th>Bytes</th><th>Type</th><th>Status</th><th></th></tr>${doneRows}</table></div>` : ""}` : ""}
-        <h4>Frames</h4><div class="row"><button class="chip" data-lw-action="refresh">Refresh</button>${dl ? `<button class="chip" data-lw-action="reset_counters" title="For a device that was reset or reflashed and kept its keys">Reset counters</button>` : ""}<span class="note" style="margin:0">Kept since Home Assistant last started.</span></div>
-        ${frames.length ? `<div class="scroll"><table><tr><th>Time</th><th>Frame</th><th>Count</th><th>Port</th><th>Data</th><th>Gateway</th></tr>${frames.map(frame).join("")}</table></div>` : `<div class="note">No frames yet.</div>`}`;
+        <div class="row"><button class="chip" data-cand-action="refresh">Refresh</button><span class="note" style="margin:0">Undecrypted — kept since Home Assistant last started.</span></div>
+        ${this._lwFramesTable(state.data.frames, state.data.gateways)}`;
     }
     async _registerJoin(form) {
       const p = this._pair, f = form.elements, error = form.querySelector("[data-join-error]"), button = form.querySelector('button[type="submit"]');
@@ -3834,9 +3939,9 @@
       if (candBox) candBox.innerHTML = (!this._hideUnadopted && cand.length) ? `
         <div class="panel scroll lw-cand">
           <div class="lw-cand-head"><h3>Unadopted radios heard in the clear</h3>
-            <span class="note">Not decrypted — no keys, so the maker is unknown. Click Adopt on a row to add it by its session keys.</span></div>
+            <span class="note">Not decrypted — no keys, so the maker is unknown. Click a row to see its signal and what it is sending; click Adopt to add it by its session keys.</span></div>
           <table><thead><tr><th>Address</th><th>Likely</th><th class="hide-s">Heard by</th><th>Signal</th><th class="num">Frames</th><th>Last activity</th><th>Adopt</th></tr></thead>
-          <tbody>${cand.map((c) => `<tr>
+          <tbody>${cand.map((c) => `<tr class="lw-cand-row${this._selCand === c.dev_addr ? " sel" : ""}" data-cand-addr="${esc(c.dev_addr)}">
             <td><span class="mono">${esc(c.dev_addr)}</span> <span class="badge">NO KEY</span></td>
             <td>${c.vendor === "yolink"
               ? `<span class="tag likely-yolink" title="DevEUI OUI ${YOLINK_OUI} is registered to YoSmart (YoLink). Unverified.">YoLink Compatible (unverified)</span>`
@@ -3845,7 +3950,7 @@
             <td>${c.rssi != null ? esc(c.rssi) + " dBm" : "—"}</td>
             <td class="num">${esc(c.frames != null ? c.frames : (c.fcnt != null ? c.fcnt : "—"))}</td>
             <td>${ago(c.last_seen, now)}</td>
-            <td class="lw-cand-act"><button class="chip" data-adopt-cand data-addr="${esc(c.dev_addr)}">Adopt…</button> <a class="chip" href="https://sweitzja.github.io/radioha/yolink/?ha=1" target="_blank" rel="noopener noreferrer">Get keys ↗</a></td></tr>`).join("")}</tbody></table>
+            <td class="lw-cand-act"><button class="chip" data-cand-details data-addr="${esc(c.dev_addr)}" aria-label="Details for ${esc(c.dev_addr)}">Details</button> <button class="chip" data-adopt-cand data-addr="${esc(c.dev_addr)}">Adopt…</button> <a class="chip" href="https://sweitzja.github.io/radioha/yolink/?ha=1" target="_blank" rel="noopener noreferrer">Get keys ↗</a></td></tr>`).join("")}</tbody></table>
         </div>` : "";
 
       // gateways
@@ -3938,8 +4043,12 @@
       this._renderPackets();
 
       // drawer
-      const dr = $("drawer"), d = this._sel ? this._devices.get(this._sel) : null;
-      dr.classList.toggle("open", !!d);
+      const dr = $("drawer");
+      const selCand = this._selCand ? (this._candidates || []).find((c) => c.dev_addr === this._selCand) : null;
+      if (this._selCand && !selCand) { this._selCand = null; this._candDrawerKey = null; }   // adopted or aged out
+      const d = (!selCand && this._sel) ? this._devices.get(this._sel) : null;
+      dr.classList.toggle("open", !!d || !!selCand);
+      if (selCand) this._renderCandidateDrawer(selCand, now);
       if (d && this._drawerKey !== d.key) {            // build once per selection so typing is not interrupted
         this._drawerKey = d.key;
         this._deviceSignalHtml = null;
